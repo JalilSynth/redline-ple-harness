@@ -492,7 +492,10 @@ class Redline(engine.Agent):
 
   async def gate(self) -> list[str]:
     self.phase = "gate"
-    items = self.deliverables()
+    # only paths the brief itself names: a path the register made up must not
+    # send the worker off to create files nobody asked for
+    brief = self.session.instruction
+    items = [d for d in self.deliverables() if d["path"].rstrip("/") in brief]
     if not items:
       return []
     raw = await self.sh(py(GATE_PY, json.dumps(items), MARKER), 120)

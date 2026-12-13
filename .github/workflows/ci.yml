@@ -1,0 +1,21 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install
+        run: |
+          uv venv --python 3.12 .venv
+          uv pip install --python .venv/bin/python -r requirements.txt -r requirements-dev.txt
+      - name: Unit tests
+        run: .venv/bin/python -m pytest -q tests
+      - name: Protocol smoke test (scripted model, Docker task container)
+        run: |
+          docker pull -q python:3.12-slim
+          .venv/bin/python tests/mock_model.py --port 4000 &
+          MODEL_BASE_URL=http://127.0.0.1:4000/v1 MODEL_API_KEY=x MODEL_NAME=gpt-oss-120b PORT=8765 .venv/bin/python serve.py &
+          sleep 3
+          .venv/bin/python tests/fake_evaluator.py --url ws://127.0.0.1:8765 --task smoke --timeout 7200

@@ -1,0 +1,25 @@
+# Serves Google-sponsored model NAMES from open weights you run yourself, for local dev-set runs at $0.
+# google-research/ple docs/models.md: "Any other LiteLLM or OpenAI-compatible proxy that serves those names
+# works too." Disclose the quantization and server in the writeup: they are not Google's endpoint.
+#
+#   LOCAL_LLM_BASE=http://127.0.0.1:11434/v1 MODEL_PROXY_KEY=$(openssl rand -hex 24) proxy/start-local.sh
+#
+# LOCAL_LLM_BASE: an OpenAI-compatible server with tool calling (Ollama, llama.cpp `llama-server --jinja`,
+# vLLM). LOCAL_GEMMA / LOCAL_GPTOSS: the model names that server knows.
+model_list:
+  - model_name: gemma-4-26b
+    litellm_params: {model: openai/os.environ/LOCAL_GEMMA, api_base: os.environ/LOCAL_LLM_BASE, api_key: "local"}
+  - model_name: gemma-4-26b-judge
+    litellm_params: {model: openai/os.environ/LOCAL_GEMMA, api_base: os.environ/LOCAL_LLM_BASE, api_key: "local"}
+  - model_name: gpt-oss-120b
+    litellm_params: {model: openai/os.environ/LOCAL_GPTOSS, api_base: os.environ/LOCAL_LLM_BASE, api_key: "local"}
+  - model_name: gpt-oss-120b-judge
+    litellm_params: {model: openai/os.environ/LOCAL_GPTOSS, api_base: os.environ/LOCAL_LLM_BASE, api_key: "local"}
+
+litellm_settings:
+  drop_params: true
+  num_retries: 3
+  request_timeout: 1800
+
+general_settings:
+  master_key: os.environ/MODEL_PROXY_KEY

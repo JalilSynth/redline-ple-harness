@@ -1,0 +1,6 @@
+Redline
+Copyright 2026 Jalil (JalilSynth)
+
+engine.py, taskbridge.py and parts of tests/fake_evaluator.py are derived from the sample submissions of
+google-research/ple (https://github.com/google-research/ple), Copyright 2026 Google LLC, licensed under the
+Apache License, Version 2.0. engine.py is the `custom-openai` sample with its logic unchanged.

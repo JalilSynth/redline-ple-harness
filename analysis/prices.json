@@ -1,0 +1,7 @@
+{
+  "_note": "USD per million tokens. Check the provider's current list prices before you publish, and state them in the writeup. gpt-oss-120b: Vertex AI MaaS list price (Dec 2026). gemma-4-26b: placeholder, verify on the Vertex AI pricing page.",
+  "gpt-oss-120b": {"input": 0.09, "cached": 0.09, "output": 0.36},
+  "gemma-4-26b": {"input": 0.10, "cached": 0.10, "output": 0.40},
+  "gemini-3.8-flash": {"input": 0.0, "cached": 0.0, "output": 0.0},
+  "claude-opus-5-5": {"input": 0.0, "cached": 0.0, "output": 0.0}
+}
