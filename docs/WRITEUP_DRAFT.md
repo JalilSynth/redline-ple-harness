@@ -5,13 +5,13 @@ Every {PLACEHOLDER} is filled from analysis/analyze.py output (docs/figures/summ
 Do not publish any number that did not come from a run.
 -->
 
-**Commit:** `{40-CHARACTER COMMIT HASH}` · **Repo:** https://github.com/JalilSynth/{REPO} · **Model:** `google-cloud/gpt-oss-120b` · **License:** Apache-2.0 (code), CC BY 4.0 (writeup)
+**Commit:** `{40-CHARACTER COMMIT HASH}` · **Repo:** https://github.com/JalilSynth/{REPO} · **Model:** `google-cloud/gemma-4-26b` · **License:** Apache-2.0 (code), CC BY 4.0 (writeup)
 
 # Redline: check before you stamp
 
 ## TL;DR
 
-Engineering offices never issue a calculation package straight from the designer's desk: a checker marks it up in red against the brief, and only then is it stamped. Redline puts one model through that same workflow (register the requirements, design, gate the files, independent check, fix, stamp) and measures what each step costs. On the 29 PLE dev tasks it scores **{SCORE_STD}** with gpt-oss-120b at **{USD_STD} USD** for the whole run, against **{SCORE_LEAN}** at **{USD_LEAN}** without the checker. The same harness with no changes scores **{SCORE_M2}** on {MODEL_2}.
+Engineering offices never issue a calculation package straight from the designer's desk: a checker marks it up in red against the brief, and only then is it stamped. Redline puts one model through that same workflow (register the requirements, design, gate the files, independent check, fix, stamp) and measures what each step costs. On the 29 PLE dev tasks it scores **{SCORE_STD}** with Gemma 4 26B A4B at **{USD_STD} USD** for the whole run, against **{SCORE_LEAN}** at **{USD_LEAN}** without the checker. The same harness with no changes scores **{SCORE_M2}** on {MODEL_2}.
 
 ## 1. The problem a plain loop gets wrong
 
@@ -44,7 +44,7 @@ Every model call is tagged with its phase and logged, which is what makes Sectio
 
 ![score vs cost](figures/score_vs_cost.png)
 
-{Paste docs/figures/summary.md table here.} Prices used: gpt-oss-120b {0.09 / 0.36} USD per million input/output tokens (Vertex AI list price, {date}). Judge: {judge model and why}.
+{Paste docs/figures/summary.md table here.} Prices used: gemma-4-26b {Vertex AI list price} USD per million input/output tokens (Vertex AI list price, {date}). Judge: {judge model and why}.
 
 ![phase cost](figures/phase_cost.png)
 
@@ -81,7 +81,7 @@ Same code, same prompts, only `model_api` changed.
 
 | Model | Mean dev score | Cost | Notes |
 |---|---|---|---|
-| gpt-oss-120b (submitted) | {…} | {…} | {…} |
+| gemma-4-26b (submitted) | {…} | {…} | {…} |
 | {MODEL_2} | {…} | {…} | {e.g. register JSON parse failures, tool-call format issues} |
 
 {Which phases transfer and which depend on the model, e.g. weaker models benefit more from the gate.}
@@ -98,5 +98,5 @@ Same code, same prompts, only `model_api` changed.
 git clone https://github.com/google-research/ple && cd ple
 uv run python -m kit check ../{REPO} --env-file local.env
 uv run python eval/run.py ../{REPO} --env-file local.env
-python ../{REPO}/analysis/analyze.py --run "gpt-oss-120b · standard=runs/<run>" --out ../{REPO}/docs/figures
+python ../{REPO}/analysis/analyze.py --run "gemma-4-26b · standard=runs/<run>" --out ../{REPO}/docs/figures
 ```

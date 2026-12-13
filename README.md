@@ -40,7 +40,7 @@ Each model call is tagged with its phase, and at the end of every task Redline l
 ## Layout
 
 ```
-submission.yaml        model, build and serve commands (google-cloud/gpt-oss-120b, profile standard)
+submission.yaml        model, build and serve commands (google-cloud/gemma-4-26b, profile standard)
 serve.py               entry point: WebSocket server on $PORT
 harness.py             Redline phases, budget governor, telemetry
 engine.py              the custom-openai reference loop from google-research/ple, unchanged (Apache-2.0)

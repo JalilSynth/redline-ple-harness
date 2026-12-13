@@ -1,11 +1,13 @@
 # Redline: check-before-you-stamp agent harness for Physical-Engineering's Last Exam.
 name: redline
-model_api: google-cloud/gpt-oss-120b
+model_api: google-cloud/gemma-4-26b
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
-  # gpt-oss 120B has a 131,072-token window: compact at 90k to leave room for a 32k reply
-  COMPACT_AT_TOKENS: "90000"
+  # dev runs serve Gemma 4 26B A4B locally with a 65,536-token context (OLLAMA_CONTEXT_LENGTH):
+  # compact at 40k and cap replies at 16k so prompt + reply always fit
+  COMPACT_AT_TOKENS: "40000"
+  MAX_OUTPUT_TOKENS: "16000"
   REDLINE_PROFILE: "standard"
