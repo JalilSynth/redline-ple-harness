@@ -1,0 +1,11 @@
+# Redline: check-before-you-stamp agent harness for Physical-Engineering's Last Exam.
+name: redline
+model_api: google-cloud/gpt-oss-120b
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
+env:
+  # gpt-oss 120B has a 131,072-token window: compact at 90k to leave room for a 32k reply
+  COMPACT_AT_TOKENS: "90000"
+  REDLINE_PROFILE: "standard"

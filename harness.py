@@ -1,0 +1,684 @@
+"""Redline: a check-before-you-stamp agent harness for PLE.
+
+Engineering offices do not issue a drawing or a calculation package straight
+from the designer's desk: a checker marks it up in red against the brief first,
+and only then is it stamped. Redline runs the same workflow around a single
+tool-calling model:
+
+  0. recon     deterministic, no model call: inventory the task files and the
+               tools installed in the container
+  1. register  one model call: turn the brief into a requirements register
+               (deliverables with paths and formats, constraints flagged hard
+               or soft, how each one can be verified)
+  2. work      the tool-calling loop from `engine.py`, primed with the recon
+               report and the register, under a turn budget
+  3. gate      deterministic, no model call: every registered deliverable
+               exists, is non-empty and opens as the format it claims to be
+  4. check     one model call with a fresh context (no worker history): an
+               independent checker reads the deliverables' extracted text
+               against the register and returns redlines
+  5. fix       redlines go back to the worker; steps 2 to 4 repeat while the
+               budget allows
+  6. stamp     the final message lists every deliverable and the register's
+               status, because rubric graders read it beside the files
+
+Every model call is tagged with its phase, so token use per phase is logged at
+the end of each task (`redline-telemetry {...}` in the run log) and the
+score-vs-cost analysis in `analysis/` can attribute cost to each phase.
+
+The budget is set with `REDLINE_PROFILE` (`lean`, `standard`, `deep`) and can
+be overridden piece by piece (`REDLINE_MAX_TURNS`, `REDLINE_CHECK_ROUNDS`,
+`REDLINE_RECON`, `REDLINE_REGISTER`, `REDLINE_GATE`) for ablations.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import time
+from typing import Any
+
+import engine
+import taskbridge
+
+PROFILES = {
+    # turns: tool-calling turns of the worker across all rounds
+    # rounds: checker rounds (0 = no checker, gate only)
+    "lean": {"turns": 80, "rounds": 0},
+    "standard": {"turns": 200, "rounds": 1},
+    "deep": {"turns": 400, "rounds": 2},
+}
+PROFILE = os.environ.get("REDLINE_PROFILE", "standard").strip().lower()
+_P = PROFILES.get(PROFILE, PROFILES["standard"])
+
+
+def _flag(name: str, default: bool) -> bool:
+  value = os.environ.get(name)
+  if value is None or value.strip() == "":
+    return default
+  return value.strip().lower() not in ("0", "false", "no", "off")
+
+
+MAX_TURNS = int(os.environ.get("REDLINE_MAX_TURNS") or _P["turns"])
+CHECK_ROUNDS = int(os.environ.get("REDLINE_CHECK_ROUNDS") or _P["rounds"])
+USE_RECON = _flag("REDLINE_RECON", True)
+USE_REGISTER = _flag("REDLINE_REGISTER", True)
+USE_GATE = _flag("REDLINE_GATE", True)
+# extra gate-only fix rounds when the checker is off or out of rounds
+GATE_ROUNDS = int(os.environ.get("REDLINE_GATE_ROUNDS") or 1)
+# do not start a checker round with less time than this left
+CHECK_MIN_SEC = 900
+DIGEST_CHARS = int(os.environ.get("REDLINE_DIGEST_CHARS") or 60_000)
+MARKER = "/tmp/.redline_t0"
+
+# ---------------------------------------------------------------- prompts --
+
+SYSTEM = engine.SYSTEM + """
+
+You work like a design engineer whose package goes to an independent checker before it is issued:
+- A requirements register for this task is below. Treat every hard constraint as a pass/fail safety or \
+feasibility check: a deliverable that breaks one is rejected outright, however good the rest is.
+- Satisfy as many constraints as you can, and then improve the design objective (cost, size, margin) only \
+while every hard constraint still holds.
+- Show your engineering: state the code clause, formula, inputs and units behind each key number in the \
+deliverable itself, and compute with python rather than by hand.
+- Never invent input data. If a value is missing, say what you assumed and why in the deliverable.
+- Write every deliverable early at the exact path and format required, then improve it.
+"""
+
+REGISTER_PROMPT = """You are the lead engineer opening a new job. Read the task brief and the recon report of the \
+project files, then write the job's requirements register.
+
+Answer with one JSON object and nothing else, in this shape:
+{
+  "deliverables": [{"path": "<absolute container path, or a folder ending in />", "format": "<docx|xlsx|pdf|md|\
+csv|json|zip|ifc|py|txt|...>", "contents": "<what it must contain, in one line>"}],
+  "constraints": [{"id": "C1", "text": "<one checkable requirement>", "hard": true, "verify": "<how a checker \
+can confirm it from the deliverable>"}],
+  "inputs": ["<project files that must be read before designing>"],
+  "plan": ["<short ordered steps>"]
+}
+
+Rules: use only paths and facts present in the brief or the recon report; mark a constraint hard when breaking \
+it makes the design unsafe, infeasible, non-compliant with a cited code or rejects the submission (wrong path, \
+wrong format, missing item); list at most 30 constraints, most important first; keep every string short."""
+
+CHECK_SYSTEM = """You are the independent checking engineer. You did not do this work, and your job is to find \
+what is wrong with it before it is issued. You receive the task brief, the requirements register and the text \
+extracted from the deliverables (long files are cut). Be concrete and strict, but report only problems you can \
+point to in the text: missing deliverables or sections, numbers that contradict inputs or each other, unit \
+errors, unjustified assumptions, code checks that were skipped, broken hard constraints.
+
+Answer with one JSON object and nothing else:
+{
+  "verdict": "issue" | "revise",
+  "redlines": [{"id": "R1", "constraint": "<register id or ->", "severity": "hard" | "major" | "minor", \
+"issue": "<what is wrong, citing the file>", "fix": "<what the designer must change>"}],
+  "compliance": [{"id": "<register id>", "status": "met" | "not_met" | "unverified", "evidence": "<short>"}]
+}
+Use "issue" only when there is no hard or major redline. List at most 15 redlines, most severe first."""
+
+FIX_PROMPT = """The checker returned the package with these redlines (gate = automatic file checks, checker = \
+independent engineering review):
+
+{redlines}
+
+Fix every hard and major redline in the deliverables themselves, re-verify the numbers you change, and check the \
+files open. Do not rewrite parts that were not marked. When you are done, answer without calling a tool with your \
+summary of the deliverables."""
+
+# ------------------------------------------------------ container scripts --
+
+RECON_PY = r'''
+import os, sys, json, shutil, importlib.util
+roots = [r for r in json.loads(sys.argv[1]) if os.path.isdir(r)]
+seen, files = set(), []
+for root in roots:
+    for d, dirs, names in os.walk(root):
+        dirs[:] = [x for x in dirs if not x.startswith('.') and x not in ('node_modules', '__pycache__', 'venv')]
+        if d.count(os.sep) - root.count(os.sep) > 6:
+            dirs[:] = []
+        for n in names:
+            p = os.path.join(d, n)
+            rp = os.path.realpath(p)
+            if rp in seen or n.startswith('.'):
+                continue
+            seen.add(rp)
+            try:
+                files.append((p, os.path.getsize(p)))
+            except OSError:
+                pass
+        if len(files) > 4000:
+            break
+ext = {}
+for p, s in files:
+    e = os.path.splitext(p)[1].lower() or '(none)'
+    ext[e] = ext.get(e, 0) + 1
+print('FILES: %d under %s' % (len(files), ', '.join(roots)))
+print('BY EXTENSION: ' + ', '.join('%s %d' % kv for kv in sorted(ext.items(), key=lambda kv: -kv[1])[:25]))
+for p, s in sorted(files)[:250]:
+    print('  %9d  %s' % (s, p))
+if len(files) > 250:
+    print('  ... %d more files' % (len(files) - 250))
+mods = ['numpy', 'scipy', 'pandas', 'openpyxl', 'docx', 'pptx', 'pypdf', 'pdfplumber', 'fitz', 'reportlab',
+        'matplotlib', 'ifcopenshell', 'ezdxf', 'shapely', 'networkx', 'sympy', 'pint', 'xlsxwriter', 'fpdf']
+print('PYTHON %s; modules: %s' % (sys.version.split()[0],
+      ', '.join(m for m in mods if importlib.util.find_spec(m)) or 'none of the usual'))
+tools = ['pdftotext', 'libreoffice', 'soffice', 'pandoc', 'unzip', 'zip', 'node', 'git', 'convert']
+print('CLI: ' + (', '.join(t for t in tools if shutil.which(t)) or 'none of the usual'))
+'''
+
+GATE_PY = r'''
+import os, sys, json, zipfile
+marker = sys.argv[2]
+t0 = os.path.getmtime(marker) if os.path.exists(marker) else 0
+out = []
+for item in json.loads(sys.argv[1]):
+    p, fmt = item['path'], (item.get('format') or '').lower().strip('.')
+    r = {'path': p, 'ok': False, 'why': ''}
+    try:
+        if p.endswith('/'):
+            new = []
+            for d, _, names in os.walk(p):
+                for n in names:
+                    q = os.path.join(d, n)
+                    if os.path.getmtime(q) >= t0:
+                        new.append(q)
+            r['ok'] = bool(new)
+            r['why'] = '%d new or changed files' % len(new) if new else 'no file was created or changed in this folder'
+            out.append(r); continue
+        if not os.path.exists(p):
+            r['why'] = 'missing'; out.append(r); continue
+        size = os.path.getsize(p)
+        if size == 0:
+            r['why'] = 'empty file'; out.append(r); continue
+        e = (os.path.splitext(p)[1].lower().strip('.') or fmt)
+        with open(p, 'rb') as f:
+            head = f.read(4096)
+        if e in ('docx', 'xlsx', 'pptx'):
+            z = zipfile.ZipFile(p); bad = z.testzip()
+            r['ok'] = '[Content_Types].xml' in z.namelist() and bad is None
+            r['why'] = 'valid Office file' if r['ok'] else 'not a valid Office (OOXML) file'
+        elif e == 'zip':
+            z = zipfile.ZipFile(p); bad = z.testzip(); names = z.namelist()
+            r['ok'] = bad is None and bool(names)
+            r['why'] = 'zip with %d entries: %s' % (len(names), ', '.join(names[:40]))
+        elif e == 'pdf':
+            r['ok'] = head.startswith(b'%PDF'); r['why'] = 'PDF header' if r['ok'] else 'not a PDF'
+        elif e == 'json':
+            json.load(open(p)); r['ok'] = True; r['why'] = 'valid JSON'
+        elif e == 'py':
+            compile(open(p).read(), p, 'exec'); r['ok'] = True; r['why'] = 'compiles'
+        elif e == 'ifc':
+            text = open(p, errors='replace').read()
+            r['ok'] = 'ISO-10303-21' in text[:200] and 'END-ISO-10303-21' in text[-400:]
+            r['why'] = 'IFC STEP file' if r['ok'] else 'not a complete IFC STEP file (header or END-ISO-10303-21 missing)'
+        else:
+            r['ok'] = True; r['why'] = '%d bytes' % size
+    except Exception as exc:
+        r['why'] = '%s: %s' % (type(exc).__name__, str(exc)[:200])
+    out.append(r)
+print(json.dumps(out))
+'''
+
+DIGEST_PY = r'''
+import os, sys, json, re, zipfile, io, shutil, subprocess
+paths, marker, budget = json.loads(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+t0 = os.path.getmtime(marker) if os.path.exists(marker) else 0
+TEXT = ('.md', '.txt', '.csv', '.json', '.yaml', '.yml', '.py', '.html', '.xml', '.tex', '.ifc', '.log')
+def ooxml(data, ext):
+    z = zipfile.ZipFile(io.BytesIO(data)); parts = []
+    if ext == '.docx':
+        names = [n for n in z.namelist() if n.startswith('word/') and n.endswith('.xml') and ('document' in n or 'table' in n)]
+    elif ext == '.pptx':
+        names = sorted(n for n in z.namelist() if n.startswith('ppt/slides/slide'))
+    else:
+        try:
+            import openpyxl
+            wb = openpyxl.load_workbook(io.BytesIO(data), data_only=False, read_only=True)
+            for ws in wb.worksheets:
+                parts.append('[sheet %s]' % ws.title)
+                for i, row in enumerate(ws.iter_rows(values_only=True)):
+                    if i > 300: parts.append('...'); break
+                    vals = ['' if v is None else str(v) for v in row]
+                    if any(vals): parts.append(' | '.join(vals).rstrip(' |'))
+            return '\n'.join(parts)
+        except Exception:
+            names = [n for n in z.namelist() if n.startswith('xl/') and n.endswith('.xml')]
+    for n in names:
+        s = z.read(n).decode('utf-8', 'replace')
+        s = re.sub(r'</(w:p|a:p|row)>', '\n', s)
+        s = re.sub(r'<[^>]+>', '', s)
+        parts.append(re.sub(r'[ \t]+', ' ', s))
+    return '\n'.join(parts)
+def text_of(name, data):
+    ext = os.path.splitext(name)[1].lower()
+    try:
+        if ext in ('.docx', '.xlsx', '.pptx'):
+            return ooxml(data, ext)
+        if ext == '.pdf':
+            if shutil.which('pdftotext'):
+                return subprocess.run(['pdftotext', '-layout', '-', '-'], input=data, capture_output=True, timeout=60).stdout.decode('utf-8', 'replace')
+            try:
+                import pypdf
+                return '\n'.join((p.extract_text() or '') for p in pypdf.PdfReader(io.BytesIO(data)).pages)
+            except Exception:
+                return '(PDF, no text extractor in the container)'
+        if ext == '.zip':
+            z = zipfile.ZipFile(io.BytesIO(data)); out = ['(zip: %s)' % ', '.join(z.namelist()[:60])]
+            for n in z.namelist()[:40]:
+                if not n.endswith('/'):
+                    out.append('--- %s :: %s ---\n%s' % (name, n, text_of(n, z.read(n))[:6000]))
+            return '\n'.join(out)
+        if ext in TEXT or b'\0' not in data[:4096]:
+            return data.decode('utf-8', 'replace')
+        return '(binary file, %d bytes)' % len(data)
+    except Exception as exc:
+        return '(could not read: %s)' % exc
+files = []
+for p in paths:
+    if p.endswith('/') and os.path.isdir(p):
+        for d, _, names in os.walk(p):
+            for n in sorted(names):
+                q = os.path.join(d, n)
+                if os.path.getmtime(q) >= t0: files.append(q)
+    elif os.path.isfile(p):
+        files.append(p)
+per = max(2000, budget // max(1, len(files)))
+out = []
+for q in files[:40]:
+    try:
+        data = open(q, 'rb').read()
+    except OSError as exc:
+        out.append('=== %s ===\n(unreadable: %s)' % (q, exc)); continue
+    t = re.sub(r'\n{3,}', '\n\n', text_of(q, data))
+    if len(t) > per:
+        t = t[:per * 3 // 4] + '\n[... cut ...]\n' + t[-per // 4:]
+    out.append('=== %s (%d bytes) ===\n%s' % (q, len(data), t))
+print('\n\n'.join(out)[:budget] if out else '(no deliverable files found)')
+'''
+
+PATH_RE = re.compile(r"(/(?:app|filesystem|output|workspace|data|home)[\w./\-]*)")
+
+
+def py(script: str, *args: str) -> str:
+  """Builds a bash command that runs `script` with python3 and `args`."""
+  quoted = " ".join("'" + a.replace("'", "'\"'\"'") + "'" for a in args)
+  payload = base64.b64encode(script.encode()).decode()
+  return (
+      f"python3 -c \"import base64,sys;exec(base64.b64decode('{payload}'))\""
+      f" {quoted}"
+  )
+
+
+def parse_json(text: str) -> dict[str, Any] | None:
+  """Extracts the first JSON object from a model reply."""
+  text = engine.visible(text or "")
+  fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S)
+  candidates = [fence.group(1)] if fence else []
+  start = text.find("{")
+  if start >= 0:
+    candidates.append(text[start : text.rfind("}") + 1])
+  for c in candidates:
+    try:
+      value = json.loads(c)
+      if isinstance(value, dict):
+        return value
+    except json.JSONDecodeError:
+      continue
+  return None
+
+
+class Redline(engine.Agent):
+  """`engine.Agent` with recon, register, gate, checker and a turn budget."""
+
+  def __init__(self, session: taskbridge.Session):
+    super().__init__(session)
+    self.phase = "setup"
+    self.usage: dict[str, dict[str, int]] = {}
+    self.turns = 0
+    self.register: dict[str, Any] = {}
+    self.compliance: list[dict[str, Any]] = []
+    self.gate_log: list[dict[str, Any]] = []
+    self.events: list[str] = []
+    self.t0 = time.monotonic()
+    self.fixed_after_check = False
+
+  # ----------------------------------------------------------- telemetry --
+
+  async def report(self, reply: engine.Reply) -> None:
+    await super().report(reply)
+    u = reply.usage
+    if u is None:
+      return
+    slot = self.usage.setdefault(
+        self.phase, {"calls": 0, "input": 0, "output": 0, "cached": 0}
+    )
+    slot["calls"] += 1
+    slot["input"] += u.prompt_tokens or 0
+    slot["output"] += u.completion_tokens or 0
+    slot["cached"] += (
+        getattr(getattr(u, "prompt_tokens_details", None), "cached_tokens", 0)
+        or 0
+    )
+
+  async def note(self, text: str) -> None:
+    self.events.append(text)
+    await self.session.log(f"redline: {text}")
+
+  async def telemetry(self) -> None:
+    await self.session.log(
+        "redline-telemetry "
+        + json.dumps({
+            "profile": PROFILE,
+            "model": engine.MODEL,
+            "turns": self.turns,
+            "max_turns": MAX_TURNS,
+            "check_rounds": CHECK_ROUNDS,
+            "recon": USE_RECON,
+            "register": USE_REGISTER,
+            "gate": USE_GATE,
+            "seconds": round(time.monotonic() - self.t0),
+            "usage": self.usage,
+            "gate_failures": [g for g in self.gate_log if not g.get("ok")],
+            "events": self.events[-40:],
+        })
+    )
+
+  # ------------------------------------------------------------- helpers --
+
+  def time_ok(self, need: float) -> bool:
+    left = self.session.time_left()
+    return left is None or left - self.finish_margin > need
+
+  async def sh(self, command: str, timeout: int = 120) -> str:
+    try:
+      result = await self.session.exec(command, timeout)
+    except taskbridge.TaskError as exc:
+      return f"(error: {exc})"
+    return result.get("output") or ""
+
+  async def side_call(self, messages: list[dict[str, Any]]) -> str:
+    """One model call outside the worker's conversation, without tools."""
+    saved, saved_tokens = self.messages, self.prompt_tokens
+    self.messages = messages
+    try:
+      reply = await self.complete(tool_choice="none", head="")
+      return engine.visible(reply.text)
+    except (engine.OutOfTime, engine.CutOff, engine.StreamCut) as exc:
+      await self.note(f"side call failed: {type(exc).__name__}")
+      return ""
+    except engine.openai.OpenAIError as exc:
+      await self.note(f"side call failed: {str(exc)[:200]}")
+      return ""
+    finally:
+      self.messages, self.prompt_tokens = saved, saved_tokens
+
+  def roots(self) -> list[str]:
+    roots = [self.session.workdir, "/app", "/filesystem", "/data", "/workspace"]
+    return list(dict.fromkeys(r for r in roots if r))
+
+  def deliverables(self) -> list[dict[str, str]]:
+    items = []
+    for d in self.register.get("deliverables") or []:
+      if isinstance(d, dict) and isinstance(d.get("path"), str):
+        p = d["path"].strip()
+        if p.startswith("/"):
+          items.append({"path": p, "format": str(d.get("format") or "")})
+    return items[:20]
+
+  # -------------------------------------------------------------- phases --
+
+  async def recon(self) -> str:
+    self.phase = "recon"
+    await self.sh(f"touch {MARKER}", 30)
+    out = await self.sh(py(RECON_PY, json.dumps(self.roots())), 120)
+    if "FILES:" not in out:  # no python3 in the container
+      out = await self.sh(
+          "find " + " ".join(self.roots()) + " -maxdepth 5 -type f -not"
+          " -path '*/.*' -printf '%10s  %p\\n' 2>/dev/null | head -300",
+          120,
+      )
+    hints = sorted(set(PATH_RE.findall(self.session.instruction)))
+    if hints:
+      out += "\nPATHS NAMED IN THE BRIEF: " + ", ".join(hints[:40])
+    await self.note(f"recon {len(out)} chars, {len(hints)} paths in brief")
+    return engine.clip(out, 12_000)
+
+  async def build_register(self, recon: str) -> None:
+    self.phase = "register"
+    text = await self.side_call([
+        {"role": "system", "content": REGISTER_PROMPT},
+        {
+            "role": "user",
+            "content": (
+                f"TASK BRIEF:\n{self.session.instruction}\n\nRECON REPORT:\n"
+                f"{recon or '(none)'}"
+            ),
+        },
+    ])
+    self.register = parse_json(text) or {}
+    if not self.register:
+      await self.note("register: no JSON in the reply, working without it")
+      return
+    await self.note(
+        f"register: {len(self.deliverables())} deliverables,"
+        f" {len(self.register.get('constraints') or [])} constraints"
+    )
+
+  def register_text(self) -> str:
+    if not self.register:
+      return "(no register: read the brief carefully and list the requirements yourself first)"
+    lines = ["Deliverables:"]
+    for d in self.register.get("deliverables") or []:
+      if isinstance(d, dict):
+        lines.append(
+            f"- {d.get('path')} [{d.get('format', '')}]: {d.get('contents', '')}"
+        )
+    lines.append("Constraints:")
+    for c in (self.register.get("constraints") or [])[:30]:
+      if isinstance(c, dict):
+        tag = "HARD" if c.get("hard") else "soft"
+        lines.append(
+            f"- {c.get('id')} ({tag}) {c.get('text')} | verify: {c.get('verify', '')}"
+        )
+    if self.register.get("inputs"):
+      lines.append("Read first: " + ", ".join(map(str, self.register["inputs"][:20])))
+    if self.register.get("plan"):
+      lines.append("Plan: " + " -> ".join(map(str, self.register["plan"][:12])))
+    return "\n".join(lines)
+
+  async def gate(self) -> list[str]:
+    self.phase = "gate"
+    items = self.deliverables()
+    if not items:
+      return []
+    raw = await self.sh(py(GATE_PY, json.dumps(items), MARKER), 120)
+    try:
+      results = json.loads(raw.strip().splitlines()[-1])
+    except (json.JSONDecodeError, IndexError):
+      await self.note(f"gate: unreadable output {raw[:200]!r}")
+      return []
+    self.gate_log = results
+    bad = [r for r in results if not r.get("ok")]
+    await self.note(f"gate: {len(results) - len(bad)}/{len(results)} pass")
+    return [f"[gate, hard] {r['path']}: {r['why']}" for r in bad]
+
+  async def check(self) -> list[str]:
+    self.phase = "check"
+    paths = [d["path"] for d in self.deliverables()]
+    if not paths:
+      paths = [self.session.workdir.rstrip("/") + "/"]
+    digest = await self.sh(
+        py(DIGEST_PY, json.dumps(paths), MARKER, str(DIGEST_CHARS)), 300
+    )
+    text = await self.side_call([
+        {"role": "system", "content": CHECK_SYSTEM},
+        {
+            "role": "user",
+            "content": (
+                f"TASK BRIEF:\n{self.session.instruction}\n\nREQUIREMENTS"
+                f" REGISTER:\n{self.register_text()}\n\nDESIGNER'S SUMMARY:\n"
+                f"{self.session.final_message[:4000]}\n\nDELIVERABLES (extracted"
+                f" text):\n{digest}"
+            ),
+        },
+    ])
+    verdict = parse_json(text)
+    if not verdict:
+      await self.note("check: no JSON in the reply")
+      return []
+    if isinstance(verdict.get("compliance"), list):
+      self.compliance = [c for c in verdict["compliance"] if isinstance(c, dict)]
+    lines = []
+    for r in verdict.get("redlines") or []:
+      if not isinstance(r, dict):
+        continue
+      sev = str(r.get("severity", "minor")).lower()
+      if sev in ("hard", "major"):
+        lines.append(
+            f"[checker, {sev}] {r.get('constraint', '-')}: {r.get('issue', '')}"
+            f" -> fix: {r.get('fix', '')}"
+        )
+    await self.note(
+        f"check: verdict {verdict.get('verdict')}, {len(lines)} hard/major"
+        " redlines"
+    )
+    return lines
+
+  async def work(self) -> str:
+    """The worker loop of `engine.Agent.run`, stopped by the turn budget."""
+    self.phase = "work"
+    nudges, head = 0, ""
+    while True:
+      if not self.time_ok(0):
+        return await self.finish("Time is almost up.")
+      if self.turns >= MAX_TURNS:
+        await self.note(f"turn budget of {MAX_TURNS} reached")
+        return await self.finish("The turn budget for this task is used up.")
+      try:
+        reply = await self.complete(head=head)
+      except engine.OutOfTime:
+        return await self.finish("Time is almost up, and the model is not answering.")
+      except engine.CutOff:
+        return await self.finish("Time is almost up.")
+      arguments = [engine.parse_arguments(c) for c in reply.calls.values()]
+      if reply.text or reply.calls:
+        self.messages.append(reply.message())
+      text = engine.visible(head + reply.text)
+      if text:
+        self.session.final_message = text
+      if not reply.calls:
+        if engine.visible(reply.text) and reply.finish == "length":
+          nudges, head = 0, head + reply.text
+          self.messages.append({
+              "role": "user",
+              "content": (
+                  f"Your reply was cut off at the {self.max_output}-token output"
+                  " limit. Continue where it stopped, and put long content in"
+                  " files with write_file rather than in a reply."
+              ),
+          })
+          continue
+        if engine.visible(reply.text) or nudges >= 2:
+          return text or self.session.final_message
+        nudges += 1
+        self.messages.append({
+            "role": "user",
+            "content": "Continue the task; when it is done, answer with your summary of the deliverables.",
+        })
+        continue
+      nudges, head = 0, ""
+      self.turns += 1
+      for call, args in zip(reply.calls.values(), arguments):
+        result = (
+            await self.run_tool(call["name"], args)
+            if isinstance(args, dict)
+            else args
+        )
+        self.messages.append(
+            {"role": "tool", "tool_call_id": call["id"], "content": result}
+        )
+      left = self.session.time_left()
+      if left is not None:
+        self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
+      if self.prompt_tokens > self.compact_at():
+        await self.compact()
+
+  def stamp(self, summary: str) -> str:
+    """The final message: the worker's summary plus the register's status."""
+    parts = [summary.strip() or "Summary unavailable."]
+    status = {str(c.get("id")): c for c in self.compliance}
+    constraints = [c for c in (self.register.get("constraints") or []) if isinstance(c, dict)]
+    if constraints:
+      title = "## Requirements register"
+      if self.compliance:
+        title += " (independent check" + (", before the last fixes)" if self.fixed_after_check else ")")
+      rows = ["", title, "",
+              "| ID | Requirement | Type | Status | Evidence |", "|---|---|---|---|---|"]
+      for c in constraints[:30]:
+        s = status.get(str(c.get("id")), {})
+        rows.append(
+            "| {} | {} | {} | {} | {} |".format(
+                c.get("id"),
+                str(c.get("text", "")).replace("|", "/")[:160],
+                "hard" if c.get("hard") else "soft",
+                s.get("status", "unverified"),
+                str(s.get("evidence", "")).replace("|", "/")[:120],
+            )
+        )
+      parts.append("\n".join(rows))
+    return "\n".join(parts)
+
+  async def run(self) -> str:
+    mcp = await self.connect_mcp()
+    left = self.session.time_left()
+    self.finish_margin = (
+        engine.FINISH_MARGIN_SEC if left is None
+        else min(engine.FINISH_MARGIN_SEC, max(left, 0) / 4)
+    )
+    recon = await self.recon() if USE_RECON else ""
+    if USE_REGISTER:
+      await self.build_register(recon)
+    self.messages = [
+        {
+            "role": "system",
+            "content": SYSTEM.format(
+                workdir=self.session.workdir,
+                mcp=mcp,
+                minutes=int(left / 60) if left else "unlimited",
+            )
+            + ("\nREQUIREMENTS REGISTER\n" + self.register_text() if USE_REGISTER else ""),
+        },
+        {
+            "role": "user",
+            "content": self.session.instruction
+            + (f"\n\n[Recon report of the project files]\n{recon}" if recon else ""),
+        },
+    ]
+    summary = await self.work()
+    checks_done, gate_fixes = 0, 0
+    while self.time_ok(CHECK_MIN_SEC / 3) and self.turns < MAX_TURNS:
+      redlines = await self.gate() if USE_GATE else []
+      if checks_done < CHECK_ROUNDS and self.time_ok(CHECK_MIN_SEC):
+        redlines += await self.check()
+        checks_done += 1
+      elif not redlines or gate_fixes >= GATE_ROUNDS:
+        break
+      else:
+        gate_fixes += 1
+      if not redlines:
+        break
+      self.fixed_after_check = bool(self.compliance)
+      self.messages.append({"role": "user", "content": FIX_PROMPT.format(redlines="\n".join(redlines))})
+      summary = await self.work()
+    final = self.stamp(summary)
+    self.session.final_message = final
+    await self.telemetry()
+    return final
+
+
+async def solve(session: taskbridge.Session) -> str:
+  return await Redline(session).run()
