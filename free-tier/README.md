@@ -57,8 +57,8 @@ Docker that has about 6 CPUs and 16 GB of RAM free per task. This folder gets bo
    `all`). Each job uploads its run; the *merge* job imports every run with `kit artifacts --from` and uploads
    `merged-artifacts`, which you unpack into `artifacts/` and commit.
 
-Runner limits: 14 GB of disk before cleanup (the workflow frees about 30 GB more), 16 GB of RAM (the
-workflow adds 8 GB of swap for the largest task), and 6 hours per job, the same as the task time limit,
+Runner limits: disk is not one (a test runner had 87 GB free, 120 GB after the cleanup step), 16 GB of
+RAM (the workflow adds 8 GB of swap for the largest task), and 6 hours per job, the same as the task time limit,
 so a task that uses all 6 hours plus its image build is cut off and has to be re-run.
 
 ## Limits to know

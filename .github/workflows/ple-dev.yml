@@ -74,7 +74,7 @@ jobs:
     env:
       TASK: ${{ matrix.task }}
     steps:
-      - name: Free disk space (the runner has 14 GB; world images need about 17 GB)
+      - name: Free disk space (world images need about 17 GB)
         run: |
           df -h /
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
