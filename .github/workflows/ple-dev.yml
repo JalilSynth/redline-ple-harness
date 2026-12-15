@@ -1,0 +1,204 @@
+# Runs the PLE dev set on free GitHub-hosted runners (public repo: 4 CPUs, 16 GB RAM, Docker),
+# one task per job, against the Kaggle model server (free-tier/kaggle_model_server.ipynb).
+#
+# Repository secrets (Settings > Secrets and variables > Actions):
+#   MODEL_PROXY_KEY  same value as the Kaggle notebook secret
+#   NTFY_TOPIC       same value as the Kaggle notebook secret
+#   HF_TOKEN         Hugging Face read token of an account with access to the dataset
+#
+# mode=prep needs no model: frees disk, installs the kit, builds the entry and downloads the tasks.
+# mode=run needs the Kaggle notebook serving: runs eval/run.py per task, then merges the artifacts.
+name: ple-dev
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "prep (no model, checks the runner) or run (needs the Kaggle notebook serving)"
+        type: choice
+        options: [prep, run]
+        default: prep
+      tasks:
+        description: "comma-separated dev task ids, or all"
+        default: wind-diaphragm-shear
+      max_parallel:
+        description: "tasks at once (the 2xT4 server answers about 2 requests at a time)"
+        default: "2"
+      kit_ref:
+        description: "google-research/ple ref"
+        default: main
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      tasks: ${{ steps.list.outputs.tasks }}
+    steps:
+      - name: Task list
+        id: list
+        env:
+          TASKS: ${{ inputs.tasks }}
+          KIT_REF: ${{ inputs.kit_ref }}
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/google-research/ple/${KIT_REF}/eval/dev_set.yaml" -o dev_set.yaml
+          python3 - <<'PY'
+          import json, os, re
+          ids = re.findall(r"^- id: (\S+)", open("dev_set.yaml").read(), re.M)
+          want = os.environ["TASKS"].strip()
+          sel = ids if want == "all" else [t.strip() for t in want.split(",") if t.strip()]
+          bad = [t for t in sel if t not in ids]
+          if bad or not sel:
+              raise SystemExit(f"unknown task ids: {bad}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("tasks=" + json.dumps(sel) + "\n")
+          print(len(sel), "tasks:", sel)
+          PY
+
+  task:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.max_parallel) }}
+      matrix:
+        task: ${{ fromJSON(needs.plan.outputs.tasks) }}
+    env:
+      TASK: ${{ matrix.task }}
+    steps:
+      - name: Free disk space (the runner has 14 GB; world images need about 17 GB)
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/share/powershell \
+            /usr/share/swift /usr/local/julia* /opt/microsoft /opt/google /usr/lib/jvm || true
+          docker image prune -af -q || true
+          sudo swapoff -a && sudo rm -f /mnt/swapfile /swapfile || true
+          df -h / /mnt
+
+      - name: Add swap (largest task asks for 16.25 GB on a 16 GB runner)
+        run: |
+          sudo fallocate -l 8G /mnt/redline.swap && sudo chmod 600 /mnt/redline.swap
+          sudo mkswap /mnt/redline.swap && sudo swapon /mnt/redline.swap
+          free -g
+
+      - uses: actions/checkout@v4
+        with:
+          path: entry
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Install the PLE kit and Harbor
+        env:
+          KIT_REF: ${{ inputs.kit_ref }}
+        run: |
+          git -C entry config core.autocrlf input
+          git clone -q https://github.com/google-research/ple kit
+          git -C kit checkout -q "$KIT_REF"
+          (cd kit && uv sync -q)
+          uv tool install -q harbor==0.20.0 --with websockets
+          uv venv -q --python 3.12 fwd && uv pip install -q --python fwd/bin/python aiohttp==3.14.5
+          echo "kit commit: $(git -C kit rev-parse HEAD)"
+
+      - name: Env file and forwarder to the Kaggle tunnel
+        env:
+          MODEL_PROXY_KEY: ${{ secrets.MODEL_PROXY_KEY }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          for v in MODEL_PROXY_KEY NTFY_TOPIC HF_TOKEN; do
+            [ -n "${!v}" ] || { echo "::error::missing repository secret $v"; exit 1; }
+          done
+          umask 077
+          cat > kit/local.env <<ENV
+          MODEL_PROXY_URL=http://localhost:4000
+          MODEL_PROXY_KEY=$MODEL_PROXY_KEY
+          JUDGE_BASE_URL=http://localhost:4000/v1
+          JUDGE_API_KEY=$MODEL_PROXY_KEY
+          JUDGE_MODEL=gemma-4-26b-judge
+          HF_TOKEN=$HF_TOKEN
+          ENV
+          NTFY_TOPIC="$NTFY_TOPIC" nohup fwd/bin/python entry/free-tier/forwarder.py > forwarder.log 2>&1 &
+          sleep 3
+          curl -s localhost:4000/status || true; echo
+
+      - name: Prep only - build the entry and download the task
+        if: inputs.mode == 'prep'
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        working-directory: kit
+        run: |
+          uv run python -m kit validate ../entry
+          uv run python -m kit build ../entry
+          uv run python - <<'PY'
+          import os, re
+          from huggingface_hub import snapshot_download
+          y = open("eval/dev_set.yaml").read()
+          repo = re.search(r"^tasks_repo: (\S+)", y, re.M).group(1)
+          path = snapshot_download(repo, repo_type="dataset", allow_patterns=[f"tasks/{os.environ['TASK']}/*"],
+                                   token=os.environ["HF_TOKEN"], local_dir="/tmp/ple-tasks")
+          files = [os.path.join(d, f) for d, _, fs in os.walk(path) for f in fs]
+          print(f"downloaded {len(files)} files for {os.environ['TASK']}")
+          PY
+          df -h /
+
+      - name: Run the task
+        if: inputs.mode == 'run'
+        working-directory: kit
+        env:
+          MODEL_PROXY_KEY: ${{ secrets.MODEL_PROXY_KEY }}
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $MODEL_PROXY_KEY" localhost:4000/v1/models)
+          [ "$code" = 200 ] || { echo "::error::model server answered $code: is the Kaggle notebook serving?"; exit 1; }
+          set +e
+          uv run python eval/run.py ../entry --env-file local.env --tasks "$TASK" --trials 1 --out "runs/$TASK"
+          rc=$?
+          df -h /
+          exit $rc
+
+      - name: Upload the run (without the task copies)
+        if: always() && inputs.mode == 'run'
+        uses: actions/upload-artifact@v4
+        with:
+          name: run-${{ matrix.task }}
+          path: |
+            kit/runs/${{ matrix.task }}
+            !kit/runs/${{ matrix.task }}/tasks
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Forwarder log
+        if: always()
+        run: tail -n 40 forwarder.log || true
+
+  merge:
+    needs: task
+    if: always() && inputs.mode == 'run'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: entry
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: run-*
+          path: runs
+      - name: Merge every task's artifacts into the entry
+        env:
+          KIT_REF: ${{ inputs.kit_ref }}
+        run: |
+          git clone -q https://github.com/google-research/ple kit
+          git -C kit checkout -q "$KIT_REF"
+          (cd kit && uv sync -q)
+          for run in runs/run-*/; do
+            echo "== $run"
+            (cd kit && uv run python -m kit artifacts ../entry --from "../$run") || echo "::warning::could not import $run"
+          done
+          ls entry/artifacts | head -40
+      - uses: actions/upload-artifact@v4
+        with:
+          name: merged-artifacts
+          path: entry/artifacts
+          retention-days: 90

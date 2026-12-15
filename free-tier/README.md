@@ -44,6 +44,23 @@ Docker that has about 6 CPUs and 16 GB of RAM free per task. This folder gets bo
    ```
 6. **Stop the VM** when nothing is running: `gcloud compute instances stop ple-runner --zone=us-central1-a`.
 
+## Without a VM: GitHub Actions
+
+`.github/workflows/ple-dev.yml` runs the kit on GitHub's free runners for public repositories
+(4 CPUs, 16 GB RAM, Docker), one task per job, against the same Kaggle notebook.
+
+1. Add three repository secrets (Settings → Secrets and variables → Actions): `MODEL_PROXY_KEY` and
+   `NTFY_TOPIC` (the same values as the Kaggle secrets) and `HF_TOKEN`.
+2. **Prep** (no GPU spent): Actions → *ple-dev* → *Run workflow* with `mode=prep`. It frees disk, installs the
+   kit, builds the entry and downloads the task, so it checks the secrets and the runner before any model run.
+3. **Run**: start the Kaggle notebook, wait until it serves, then run with `mode=run` and a task list (or
+   `all`). Each job uploads its run; the *merge* job imports every run with `kit artifacts --from` and uploads
+   `merged-artifacts`, which you unpack into `artifacts/` and commit.
+
+Runner limits: 14 GB of disk before cleanup (the workflow frees about 30 GB more), 16 GB of RAM (the
+workflow adds 8 GB of swap for the largest task), and 6 hours per job, the same as the task time limit,
+so a task that uses all 6 hours plus its image build is cut off and has to be re-run.
+
 ## Limits to know
 
 - Kaggle gives about 30 GPU hours a week and 12 hours per session; one dev run takes several sessions.
