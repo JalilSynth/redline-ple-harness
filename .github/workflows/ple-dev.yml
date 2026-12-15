@@ -10,7 +10,8 @@
 # mode=run needs the Kaggle notebook serving: runs eval/run.py per task, then merges the artifacts.
 name: ple-dev
 on:
-  push:  # until this file is on main (workflow_dispatch only lists main's workflows): prep the default task
+  push:  # until this file is on main (workflow_dispatch only lists main's workflows); repo variables
+         # PLE_MODE (prep|run) and PLE_TASKS pick what a push runs
     branches: [claude/github-actions-runner]
     paths: [.github/workflows/ple-dev.yml]
   workflow_dispatch:
@@ -34,7 +35,7 @@ permissions:
   contents: read
 
 env:
-  MODE: ${{ inputs.mode || 'prep' }}
+  MODE: ${{ inputs.mode || vars.PLE_MODE || 'prep' }}
   KIT_REF: ${{ inputs.kit_ref || 'main' }}
 
 jobs:
@@ -46,7 +47,7 @@ jobs:
       - name: Task list
         id: list
         env:
-          TASKS: ${{ inputs.tasks || 'wind-diaphragm-shear' }}
+          TASKS: ${{ inputs.tasks || vars.PLE_TASKS || 'wind-diaphragm-shear' }}
         run: |
           curl -fsSL "https://raw.githubusercontent.com/google-research/ple/${KIT_REF}/eval/dev_set.yaml" -o dev_set.yaml
           python3 - <<'PY'
@@ -153,7 +154,12 @@ jobs:
         env:
           MODEL_PROXY_KEY: ${{ secrets.MODEL_PROXY_KEY }}
         run: |
-          code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $MODEL_PROXY_KEY" localhost:4000/v1/models)
+          # The notebook needs ~15-25 min to install Ollama and pull the model: wait up to 45 min for it.
+          for i in $(seq 90); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $MODEL_PROXY_KEY" localhost:4000/v1/models)
+            [ "$code" = 200 ] && break
+            echo "model server answered $code, waiting ($i/90)"; sleep 30
+          done
           [ "$code" = 200 ] || { echo "::error::model server answered $code: is the Kaggle notebook serving?"; exit 1; }
           set +e
           uv run python eval/run.py ../entry --env-file local.env --tasks "$TASK" --trials 1 --out "runs/$TASK"
@@ -178,7 +184,7 @@ jobs:
 
   merge:
     needs: task
-    if: always() && inputs.mode == 'run'
+    if: always() && (inputs.mode || vars.PLE_MODE) == 'run'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
