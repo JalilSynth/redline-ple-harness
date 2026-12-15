@@ -38,7 +38,9 @@ assert len(KEY) >= 16 and len(TOPIC) >= 16, "use long random values for both sec
 !nvidia-smi --query-gpu=name,memory.total --format=csv""")
 
 code("""# Ollama (no root password needed on Kaggle)
+!apt-get install -y -qq zstd > /dev/null 2>&1 || (apt-get update -qq > /dev/null && apt-get install -y -qq zstd > /dev/null)  # the installer needs zstd
 !curl -fsSL https://ollama.com/install.sh | sh > /tmp/ollama-install.log 2>&1; tail -2 /tmp/ollama-install.log
+!command -v ollama || (echo "Ollama did not install:"; cat /tmp/ollama-install.log; exit 1)
 import subprocess, time, requests
 env = dict(os.environ, OLLAMA_HOST="127.0.0.1:11434", OLLAMA_MODELS="/tmp/ollama-models",
            OLLAMA_CONTEXT_LENGTH=str(CONTEXT), OLLAMA_NUM_PARALLEL=str(PARALLEL), OLLAMA_KEEP_ALIVE="-1",
