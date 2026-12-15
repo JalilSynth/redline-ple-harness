@@ -10,6 +10,9 @@
 # mode=run needs the Kaggle notebook serving: runs eval/run.py per task, then merges the artifacts.
 name: ple-dev
 on:
+  push:  # until this file is on main (workflow_dispatch only lists main's workflows): prep the default task
+    branches: [claude/github-actions-runner]
+    paths: [.github/workflows/ple-dev.yml]
   workflow_dispatch:
     inputs:
       mode:
@@ -30,6 +33,10 @@ on:
 permissions:
   contents: read
 
+env:
+  MODE: ${{ inputs.mode || 'prep' }}
+  KIT_REF: ${{ inputs.kit_ref || 'main' }}
+
 jobs:
   plan:
     runs-on: ubuntu-latest
@@ -39,8 +46,7 @@ jobs:
       - name: Task list
         id: list
         env:
-          TASKS: ${{ inputs.tasks }}
-          KIT_REF: ${{ inputs.kit_ref }}
+          TASKS: ${{ inputs.tasks || 'wind-diaphragm-shear' }}
         run: |
           curl -fsSL "https://raw.githubusercontent.com/google-research/ple/${KIT_REF}/eval/dev_set.yaml" -o dev_set.yaml
           python3 - <<'PY'
@@ -62,7 +68,7 @@ jobs:
     timeout-minutes: 360
     strategy:
       fail-fast: false
-      max-parallel: ${{ fromJSON(inputs.max_parallel) }}
+      max-parallel: ${{ fromJSON(inputs.max_parallel || '2') }}
       matrix:
         task: ${{ fromJSON(needs.plan.outputs.tasks) }}
     env:
@@ -90,8 +96,6 @@ jobs:
       - uses: astral-sh/setup-uv@v6
 
       - name: Install the PLE kit and Harbor
-        env:
-          KIT_REF: ${{ inputs.kit_ref }}
         run: |
           git -C entry config core.autocrlf input
           git clone -q https://github.com/google-research/ple kit
@@ -124,7 +128,7 @@ jobs:
           curl -s localhost:4000/status || true; echo
 
       - name: Prep only - build the entry and download the task
-        if: inputs.mode == 'prep'
+        if: env.MODE == 'prep'
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         working-directory: kit
@@ -144,7 +148,7 @@ jobs:
           df -h /
 
       - name: Run the task
-        if: inputs.mode == 'run'
+        if: env.MODE == 'run'
         working-directory: kit
         env:
           MODEL_PROXY_KEY: ${{ secrets.MODEL_PROXY_KEY }}
@@ -158,7 +162,7 @@ jobs:
           exit $rc
 
       - name: Upload the run (without the task copies)
-        if: always() && inputs.mode == 'run'
+        if: always() && env.MODE == 'run'
         uses: actions/upload-artifact@v4
         with:
           name: run-${{ matrix.task }}
@@ -186,8 +190,6 @@ jobs:
           pattern: run-*
           path: runs
       - name: Merge every task's artifacts into the entry
-        env:
-          KIT_REF: ${{ inputs.kit_ref }}
         run: |
           git clone -q https://github.com/google-research/ple kit
           git -C kit checkout -q "$KIT_REF"
