@@ -16,8 +16,8 @@ Cloudflare quick tunnel, and publishes the tunnel URL to a private ntfy.sh topic
 **Secrets** (Add-ons → Secrets): `MODEL_PROXY_KEY` (the same random key as in the VM's `local.env`) and
 `NTFY_TOPIC` (a long random string, e.g. `redline-` + 24 random characters).
 
-Run it with **Save Version → Save & Run All (Commit)**: it keeps serving in the background for `RUN_HOURS`
-(Kaggle stops a session at 12 h), with no browser tab open. Start a new version when it ends; the VM picks up
+Run it with **Save Version → Save & Run All (Commit)**: it keeps serving in the background for at most `RUN_HOURS`,
+and stops earlier once `IDLE_STOP_MIN` pass with no request, so an idle server does not burn GPU quota. Start a new version when it ends; the VM picks up
 the new URL by itself.
 
 This serves the open weights under the name `gemma-4-26b`, as `docs/models.md` of google-research/ple allows
@@ -28,7 +28,8 @@ MODEL_TAG = os.environ.get("MODEL_TAG", "gemma4:26b")     # Ollama tag (second m
 SERVED = os.environ.get("SERVED", "gemma-4-26b")           # the google-cloud name the kit asks for
 CONTEXT = 65536                                            # matches COMPACT_AT_TOKENS 40000 + 16000 output in submission.yaml
 PARALLEL = 2                                               # concurrent requests (worker + judge)
-RUN_HOURS = 11.5
+RUN_HOURS = 4.5                                            # hard cap: the notebook ends (and frees the GPU) after this
+IDLE_STOP_MIN = 40                                         # ...or this long after the last request, once runs have started
 
 from kaggle_secrets import UserSecretsClient
 _s = UserSecretsClient()
@@ -99,19 +100,26 @@ publish()
 print("published the tunnel to the topic; check from the VM with: curl -s localhost:4000/status")
 print(requests.get(f"{URL}/v1/models", headers={"Authorization": f"Bearer {KEY}"}, timeout=60).json())""")
 
-code("""# Keep serving in the background until RUN_HOURS; re-publish the URL and log health every 10 minutes
+code("""# Keep serving until RUN_HOURS, or until IDLE_STOP_MIN pass without a request after runs started;
+# re-publish the URL and log health every 5 minutes. When this cell ends the commit ends and the GPU is freed.
 end = time.time() + RUN_HOURS * 3600
+seen, last_change = 0, time.time()
 while time.time() < end:
     try:
         publish()
         h = requests.get("http://127.0.0.1:8090/health", timeout=10).json()
+        if h.get("requests", 0) != seen:
+            seen, last_change = h.get("requests", 0), time.time()
+        elif seen > 1 and time.time() - last_change > IDLE_STOP_MIN * 60:
+            print(time.strftime("%H:%M"), f"no request for {IDLE_STOP_MIN} min: stopping", flush=True); break
         up = requests.get(f"{URL}/v1/models", headers={"Authorization": f"Bearer {KEY}"}, timeout=60).status_code
         print(time.strftime("%H:%M"), h, "tunnel", up, flush=True)
         if ollama.poll() is not None or gate.poll() is not None or tunnel.poll() is not None:
             print("a server process stopped; see /tmp/*.log", flush=True); break
     except Exception as exc:
         print(time.strftime("%H:%M"), "check failed:", exc, flush=True)
-    time.sleep(600)
+    time.sleep(300)
+print(time.strftime("%H:%M"), "done after", seen, "requests", flush=True)
 !tail -5 /tmp/gate.log /tmp/ollama.log""")
 
 md("""### Fallback: llama.cpp instead of Ollama
