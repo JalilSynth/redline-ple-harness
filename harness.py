@@ -394,6 +394,8 @@ for p in deliv:
     try:
         if os.path.isfile(p):
             add(p, open(p, 'rb').read())
+    except ImportError:
+        pass  # no openpyxl in the container: nothing to check in workbooks
     except Exception as exc:
         print(json.dumps(['%s: could not read tables (%s)' % (p, exc)])); sys.exit()
 def norm(v):

@@ -57,6 +57,8 @@ def test_recon_lists_files(tmp_path):
 
 def test_provenance_flags_made_up_codes_clauses_and_repeats(tmp_path):
   openpyxl = __import__("pytest").importorskip("openpyxl")
+  if subprocess.run(["python3", "-c", "import openpyxl"], capture_output=True).returncode:
+    __import__("pytest").skip("the container-side python3 has no openpyxl")
   proj, out = tmp_path / "project", tmp_path / "output"
   proj.mkdir(); out.mkdir()
   (proj / "catalogue.csv").write_text("deck_code,capacity\nB36-20,450\nB36-18,600\n")
