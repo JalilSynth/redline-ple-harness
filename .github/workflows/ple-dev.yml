@@ -155,10 +155,10 @@ jobs:
           MODEL_PROXY_KEY: ${{ secrets.MODEL_PROXY_KEY }}
         run: |
           # The notebook needs ~15-25 min to install Ollama and pull the model: wait up to 45 min for it.
-          for i in $(seq 90); do
+          for i in $(seq 120); do
             code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $MODEL_PROXY_KEY" localhost:4000/v1/models)
             [ "$code" = 200 ] && break
-            echo "model server answered $code, waiting ($i/90)"; sleep 30
+            echo "model server answered $code, waiting ($i/120)"; sleep 30
           done
           [ "$code" = 200 ] || { echo "::error::model server answered $code: is the Kaggle notebook serving?"; exit 1; }
           set +e
