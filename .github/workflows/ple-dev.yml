@@ -1,5 +1,5 @@
 # Runs the PLE dev set on free GitHub-hosted runners (public repo: 4 CPUs, 16 GB RAM, Docker),
-# one task per job, against the Kaggle model server (free-tier/kaggle_model_server.ipynb).
+# one task per job, against the Kaggle model server (free-tier/kaggle_model_server.ipynb, capped at 4.5 h).
 #
 # Repository secrets (Settings > Secrets and variables > Actions):
 #   MODEL_PROXY_KEY  same value as the Kaggle notebook secret
