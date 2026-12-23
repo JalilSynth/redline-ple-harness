@@ -32,6 +32,10 @@ def decide(body: dict) -> dict:
     user = " ".join(part.get("text", "") for part in user if isinstance(part, dict))
   tools = [t["function"]["name"] for t in body.get("tools") or [] if t.get("type") == "function"]
   target = "mcp.txt" if "secret_word" in user else "hello.txt"
+  every = " ".join(m.get("content") if isinstance(m.get("content"), str) else json.dumps(m.get("content"))
+                   for m in msgs)
+  if "/output/submission.zip" in every:
+    return ple(body, msgs, system, tools)
   if "requirements register" in system and "lead engineer" in system:
     return {"text": json.dumps({
         "deliverables": [{"path": f"/app/{target}", "format": "txt", "contents": "one line"}],
@@ -60,6 +64,34 @@ def decide(body: dict) -> dict:
   if not any("wrote" in r or "bytes" in r for r in results[-1:]):
     return {"tool": "write_file", "args": {"path": "/app/mcp.txt", "content": word}}
   return {"text": "done"}
+
+
+# A PLE task: write the zip with a RELATIVE path, as real models do, so a run
+# checks that commands start in the task folder and the kit collects the zip.
+PLE_ZIP = (
+    "mkdir -p output && printf 'MOCK design basis: plumbing test only, no engineering.\\n' "
+    "> output/design_basis.md && python3 -c \"import zipfile; z = zipfile.ZipFile("
+    "'output/submission.zip', 'w'); z.write('output/design_basis.md', 'design_basis.md'); "
+    "z.close()\" && pwd && ls -l output/submission.zip"
+)
+
+
+def ple(body: dict, msgs: list, system: str, tools: list) -> dict:
+  if "requirements register" in system and "lead engineer" in system:
+    return {"text": json.dumps({
+        "deliverables": [{"path": "output/submission.zip", "format": "zip", "contents": "mock"}],
+        "constraints": [{"id": "C1", "text": "output/submission.zip exists", "hard": True,
+                         "verify": "ls"}],
+        "inputs": [], "plan": ["write the zip", "reply done"]})}
+  if "independent checking engineer" in system:
+    return {"text": json.dumps({"verdict": "pass", "redlines": [],
+                                "compliance": [{"id": "C1", "status": "met", "evidence": "ls"}]})}
+  if not tools or body.get("tool_choice") == "none":
+    return {"text": "MOCK run: wrote output/submission.zip with one placeholder file."}
+  last = msgs[-1] if msgs else {}
+  if last.get("role") == "user" or not any(m.get("role") == "tool" for m in msgs):
+    return {"tool": "bash", "args": {"command": PLE_ZIP}}
+  return {"text": "MOCK run: wrote output/submission.zip with one placeholder file."}
 
 
 def usage(body: dict) -> dict:

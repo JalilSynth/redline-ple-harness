@@ -8,6 +8,8 @@
 #
 # mode=prep needs no model: frees disk, installs the kit, builds the entry and downloads the tasks.
 # mode=run needs the Kaggle notebook serving: runs eval/run.py per task, then merges the artifacts.
+# mode=mock needs no GPU: the same run against tests/mock_model.py, which writes a placeholder zip
+#   with a relative path; it fails unless the kit collected the zip from the exact output path.
 name: ple-dev
 on:
   push:  # until this file is on main (workflow_dispatch only lists main's workflows); repo variables
@@ -17,9 +19,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "prep (no model, checks the runner) or run (needs the Kaggle notebook serving)"
+        description: "prep (no model), mock (scripted model, no GPU) or run (needs the Kaggle notebook serving)"
         type: choice
-        options: [prep, run]
+        options: [prep, mock, run]
         default: prep
       tasks:
         description: "comma-separated dev task ids, or all"
@@ -124,7 +126,11 @@ jobs:
           JUDGE_MODEL=gemma-4-26b-judge
           HF_TOKEN=$HF_TOKEN
           ENV
-          NTFY_TOPIC="$NTFY_TOPIC" nohup fwd/bin/python entry/free-tier/forwarder.py > forwarder.log 2>&1 &
+          if [ "$MODE" = mock ]; then
+            nohup python3 entry/tests/mock_model.py --port 4000 > forwarder.log 2>&1 &
+          else
+            NTFY_TOPIC="$NTFY_TOPIC" nohup fwd/bin/python entry/free-tier/forwarder.py > forwarder.log 2>&1 &
+          fi
           sleep 3
           curl -s localhost:4000/status || true; echo
 
@@ -149,7 +155,7 @@ jobs:
           df -h /
 
       - name: Run the task
-        if: env.MODE == 'run'
+        if: env.MODE == 'run' || env.MODE == 'mock'
         working-directory: kit
         env:
           MODEL_PROXY_KEY: ${{ secrets.MODEL_PROXY_KEY }}
@@ -165,10 +171,19 @@ jobs:
           uv run python eval/run.py ../entry --env-file local.env --tasks "$TASK" --trials 1 --out "runs/$TASK"
           rc=$?
           df -h /
+          if [ "$MODE" = mock ]; then
+            # the plumbing passes only if the zip was collected from the exact path and graded
+            zips=$(find "runs/$TASK" -path '*deliverables/files/*/output/submission.zip' | wc -l)
+            nosub=$(grep -rl ERR_NO_SUBMISSION "runs/$TASK" --include='*.json' | wc -l)
+            echo "collected zips: $zips, ERR_NO_SUBMISSION files: $nosub"
+            [ "$zips" -ge 1 ] && [ "$nosub" -eq 0 ] || { echo "::error::mock run: zip not collected"; exit 1; }
+            grep -rh "NOT DELIVERED" "runs/$TASK" --include='final_message.md' && { echo "::error::mock run: NOT DELIVERED"; exit 1; }
+            exit 0
+          fi
           exit $rc
 
       - name: Upload the run (without the task copies)
-        if: always() && env.MODE == 'run'
+        if: always() && (env.MODE == 'run' || env.MODE == 'mock')
         uses: actions/upload-artifact@v4
         with:
           name: run-${{ matrix.task }}
@@ -184,7 +199,7 @@ jobs:
 
   merge:
     needs: task
-    if: always() && (inputs.mode || vars.PLE_MODE) == 'run'
+    if: always() && ((inputs.mode || vars.PLE_MODE) == 'run' || (inputs.mode || vars.PLE_MODE) == 'mock')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
