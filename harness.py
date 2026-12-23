@@ -93,7 +93,9 @@ deliverable itself, and compute with python rather than by hand.
 - Write every deliverable early at the exact path and format required, then improve it.
 - Every code, section, product or deck type you put in a deliverable must be copied from a project catalogue or \
 schedule, and every clause you cite must appear word for word in the document you name. A row you cannot back up \
-is worse than no row: registers are scored on precision.
+is worse than no row: registers are scored on precision. If you cannot trace a code, clause or value to a project \
+document or to your own calculation, do not fill the gap: leave it out, and list it under "Unresolved" in your \
+summary and in the narrative deliverable, with what you searched.
 - Never leave placeholder numbers (round guesses, one value repeated down a column). Compute each value, and check \
 its order of magnitude against a hand estimate (for example total load = pressure x area) before you write it.
 - Keep a facts file at {facts}: append each input value you extract (value, units, file, page or clause) and each \
@@ -144,7 +146,9 @@ independent engineering review):
 {redlines}
 
 Fix every hard and major redline in the deliverables themselves, re-verify the numbers you change, and check the \
-files open. Read your facts file ({facts}) first. Do not rewrite parts that were not marked. When you are done, answer without calling a tool with your \
+files open. Read your facts file ({facts}) first. For a provenance redline, replace the value with one you can \
+trace to a project document or a calculation; if there is none, remove it and list it as unresolved. Never swap \
+one guess for another. Do not rewrite parts that were not marked. When you are done, answer without calling a tool with your \
 summary of the deliverables."""
 
 # ------------------------------------------------------ container scripts --
