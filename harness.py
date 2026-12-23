@@ -37,6 +37,7 @@ import base64
 import json
 import os
 import re
+import posixpath
 import time
 from typing import Any
 
@@ -72,6 +73,10 @@ GATE_ROUNDS = int(os.environ.get("REDLINE_GATE_ROUNDS") or 1)
 CHECK_MIN_SEC = 900
 DIGEST_CHARS = int(os.environ.get("REDLINE_DIGEST_CHARS") or 60_000)
 MARKER = "/tmp/.redline_t0"
+FACTS = "/tmp/redline_facts.md"
+# with this share of the time left after a round, the checker gets another round
+EXTRA_ROUND_SHARE = float(os.environ.get("REDLINE_EXTRA_ROUND_SHARE") or 0.35)
+MAX_CHECK_ROUNDS = int(os.environ.get("REDLINE_MAX_CHECK_ROUNDS") or 4)
 
 # ---------------------------------------------------------------- prompts --
 
@@ -86,6 +91,14 @@ while every hard constraint still holds.
 deliverable itself, and compute with python rather than by hand.
 - Never invent input data. If a value is missing, say what you assumed and why in the deliverable.
 - Write every deliverable early at the exact path and format required, then improve it.
+- Every code, section, product or deck type you put in a deliverable must be copied from a project catalogue or \
+schedule, and every clause you cite must appear word for word in the document you name. A row you cannot back up \
+is worse than no row: registers are scored on precision.
+- Never leave placeholder numbers (round guesses, one value repeated down a column). Compute each value, and check \
+its order of magnitude against a hand estimate (for example total load = pressure x area) before you write it.
+- Keep a facts file at {facts}: append each input value you extract (value, units, file, page or clause) and each \
+design decision as you go. Earlier turns get removed when the context fills up; this file is how you keep them.
+- Use the whole time you have. Finishing early with unverified numbers scores worse than checking them.
 """
 
 REGISTER_PROMPT = """You are the lead engineer opening a new job. Read the task brief and the recon report of the \
@@ -110,6 +123,11 @@ what is wrong with it before it is issued. You receive the task brief, the requi
 extracted from the deliverables (long files are cut). Be concrete and strict, but report only problems you can \
 point to in the text: missing deliverables or sections, numbers that contradict inputs or each other, unit \
 errors, unjustified assumptions, code checks that were skipped, broken hard constraints.
+Also hunt for placeholder work: codes or types that do not look like they come from a catalogue, round or repeated \
+numbers, a single row where many are expected, and results whose order of magnitude is impossible (estimate the \
+expected size of key results from the inputs, for example pressure x area for a total load, and redline anything off \
+by more than a factor of 3). Mark a constraint "met" only when the extracted text shows the evidence; otherwise \
+"unverified".
 
 Answer with one JSON object and nothing else:
 {
@@ -126,7 +144,7 @@ independent engineering review):
 {redlines}
 
 Fix every hard and major redline in the deliverables themselves, re-verify the numbers you change, and check the \
-files open. Do not rewrite parts that were not marked. When you are done, answer without calling a tool with your \
+files open. Read your facts file ({facts}) first. Do not rewrite parts that were not marked. When you are done, answer without calling a tool with your \
 summary of the deliverables."""
 
 # ------------------------------------------------------ container scripts --
@@ -300,6 +318,123 @@ for q in files[:40]:
 print('\n\n'.join(out)[:budget] if out else '(no deliverable files found)')
 '''
 
+PROVENANCE_PY = r'''
+import os, sys, json, re, zipfile, io, shutil, subprocess
+deliv, roots, skip = json.loads(sys.argv[1]), json.loads(sys.argv[2]), json.loads(sys.argv[3])
+skip = [os.path.realpath(s).rstrip('/') + '/' for s in skip]
+def pdf_text(data):
+    if shutil.which('pdftotext'):
+        try:
+            return subprocess.run(['pdftotext', '-layout', '-', '-'], input=data, capture_output=True, timeout=60).stdout.decode('utf-8', 'replace')
+        except Exception:
+            pass
+    try:
+        import pypdf
+        return '\n'.join((p.extract_text() or '') for p in pypdf.PdfReader(io.BytesIO(data)).pages)
+    except Exception:
+        return None
+def xlsx_rows(data):
+    import openpyxl
+    wb = openpyxl.load_workbook(io.BytesIO(data), data_only=True, read_only=True)
+    return {ws.title: [list(r) for r in ws.iter_rows(values_only=True)] for ws in wb.worksheets}
+def text_of(name, data):
+    ext = os.path.splitext(name)[1].lower()
+    if ext == '.pdf':
+        return pdf_text(data)
+    if ext == '.xlsx':
+        try:
+            return '\n'.join(' | '.join('' if v is None else str(v) for v in r) for rows in xlsx_rows(data).values() for r in rows)
+        except Exception:
+            return None
+    if ext in ('.docx', '.pptx'):
+        try:
+            z = zipfile.ZipFile(io.BytesIO(data))
+            return '\n'.join(re.sub(r'<[^>]+>', ' ', z.read(n).decode('utf-8', 'replace')) for n in z.namelist() if n.endswith('.xml'))
+        except Exception:
+            return None
+    if b'\0' in data[:4096]:
+        return None
+    return data.decode('utf-8', 'replace')
+# corpus: every project file outside the output folders, by basename
+docs = {}
+for root in roots:
+    if not os.path.isdir(root):
+        continue
+    for d, dirs, names in os.walk(root):
+        dirs[:] = [x for x in dirs if not x.startswith('.')]
+        if any((os.path.realpath(d).rstrip('/') + '/').startswith(s) for s in skip):
+            dirs[:] = []; continue
+        for n in names:
+            p = os.path.join(d, n)
+            try:
+                if os.path.getsize(p) > 20_000_000 or n in docs:
+                    continue
+                t = text_of(n, open(p, 'rb').read())
+            except Exception:
+                t = None
+            docs[n] = t
+corpus = '\n'.join(t for t in docs.values() if t)
+low = corpus.lower()
+# tables in the deliverables, zips opened
+tables = []
+def add(name, data):
+    ext = os.path.splitext(name)[1].lower()
+    if ext == '.zip':
+        z = zipfile.ZipFile(io.BytesIO(data))
+        for n in z.namelist():
+            if not n.endswith('/'):
+                add(name + '::' + n, z.read(n))
+    elif ext == '.xlsx':
+        for sheet, rows in xlsx_rows(data).items():
+            tables.append((name.split('::')[-1] + '/' + sheet, rows))
+    elif ext == '.csv':
+        import csv
+        tables.append((name.split('::')[-1], list(csv.reader(io.StringIO(data.decode('utf-8', 'replace'))))))
+for p in deliv:
+    try:
+        if os.path.isfile(p):
+            add(p, open(p, 'rb').read())
+    except Exception as exc:
+        print(json.dumps(['%s: could not read tables (%s)' % (p, exc)])); sys.exit()
+def norm(v):
+    return str(v).strip() if v is not None else ''
+CODE = re.compile(r'(^|_)(code|section|type|catalog|catalogue|model|product|sku|mark)($|_)')
+issues = []
+for name, rows in tables:
+    rows = [r for r in rows if r and any(v not in (None, '') for v in r)]
+    if len(rows) < 2:
+        continue
+    head = [norm(h).lower() for h in rows[0]]
+    body = rows[1:]
+    col = lambda i: [r[i] for r in body if i < len(r) and r[i] not in (None, '')]
+    # codes that appear nowhere in the project documents
+    for i, h in enumerate(head):
+        if CODE.search(h):
+            missing = sorted({norm(v) for v in col(i) if isinstance(v, str) and norm(v)
+                              and not re.search(r'(?<![a-z0-9])' + re.escape(norm(v).lower()) + r'(?![a-z0-9])', low)})
+            if missing:
+                issues.append('%s column %s: %s not found in any project document (made-up code? use one from the catalogue/schedule)' % (name, h, ', '.join(missing[:6])))
+    # register rows: document must exist, clause must appear in it
+    if 'document' in head and 'clause' in head:
+        di, ci = head.index('document'), head.index('clause')
+        for r in body:
+            doc = norm(r[di]) if di < len(r) else ''
+            cl = norm(r[ci]) if ci < len(r) else ''
+            if not doc:
+                continue
+            hit = docs.get(doc) if doc in docs else next((t for n, t in docs.items() if doc.lower() in n.lower() or os.path.splitext(n)[0].lower() == os.path.splitext(doc)[0].lower()), False)
+            if hit is False:
+                issues.append('%s: cites %r, which is not a project document' % (name, doc))
+            elif hit and cl and not re.search(r'(?<![\w.])' + re.escape(cl) + r'(?![\w])', hit):
+                issues.append('%s: clause %r does not appear in %s (cite only clauses you can quote)' % (name, cl, doc))
+    # numeric columns that are one repeated value
+    for i, h in enumerate(head):
+        vals = [v for v in col(i) if isinstance(v, (int, float)) and not isinstance(v, bool)]
+        if len(vals) >= 4 and len(vals) == len(col(i)) and len(set(vals)) == 1 and vals[0] not in (0, 1):
+            issues.append('%s column %s: all %d rows are %g (placeholder, or not computed per row?)' % (name, h, len(vals), vals[0]))
+print(json.dumps(issues[:15]))
+'''
+
 PATH_RE = re.compile(r"(/(?:app|filesystem|output|workspace|data|home)[\w./\-]*)")
 
 
@@ -345,6 +480,7 @@ class Redline(engine.Agent):
     self.events: list[str] = []
     self.t0 = time.monotonic()
     self.fixed_after_check = False
+    self.total_time: float | None = None
 
   # ----------------------------------------------------------- telemetry --
 
@@ -389,6 +525,27 @@ class Redline(engine.Agent):
 
   # ------------------------------------------------------------- helpers --
 
+  def time_ample(self, checks_done: int) -> bool:
+    """Whether enough of the task's time is left for another checker round."""
+    left = self.session.time_left()
+    return (
+        CHECK_ROUNDS > 0 and checks_done < MAX_CHECK_ROUNDS
+        and left is not None and self.total_time
+        and left / self.total_time >= EXTRA_ROUND_SHARE
+    )
+
+  async def compact(self, force: bool = False) -> bool:
+    """`engine.Agent.compact`, with the facts file added to the notes."""
+    before = len(self.messages)
+    done = await super().compact(force)
+    if done and len(self.messages) < before and self.messages[2]["role"] == "user":
+      facts = await self.sh(f"tail -c 6000 {FACTS} 2>/dev/null", 30)
+      if facts.strip():
+        self.messages[2]["content"] += (
+            f"\n\nYour facts file {FACTS} (last part):\n" + facts[-6000:]
+        )
+    return done
+
   def time_ok(self, need: float) -> bool:
     left = self.session.time_left()
     return left is None or left - self.finish_margin > need
@@ -425,8 +582,14 @@ class Redline(engine.Agent):
     for d in self.register.get("deliverables") or []:
       if isinstance(d, dict) and isinstance(d.get("path"), str):
         p = d["path"].strip()
+        if p and not p.startswith("/"):
+          # a path relative to the working folder, as briefs often give them
+          p = posixpath.normpath(posixpath.join(self.session.workdir, p)) + (
+              "/" if p.endswith("/") else ""
+          )
         if p.startswith("/"):
-          items.append({"path": p, "format": str(d.get("format") or "")})
+          items.append({"path": p, "format": str(d.get("format") or ""),
+                        "given": d["path"].strip()})
     return items[:20]
 
   # -------------------------------------------------------------- phases --
@@ -495,8 +658,13 @@ class Redline(engine.Agent):
     # only paths the brief itself names: a path the register made up must not
     # send the worker off to create files nobody asked for
     brief = self.session.instruction
-    items = [d for d in self.deliverables() if d["path"].rstrip("/") in brief]
+    items = [
+        d for d in self.deliverables()
+        if d["path"].rstrip("/") in brief or d["given"].rstrip("/") in brief
+        or posixpath.basename(d["path"].rstrip("/")) in brief
+    ]
     if not items:
+      await self.note("gate: no deliverable path from the brief to check")
       return []
     raw = await self.sh(py(GATE_PY, json.dumps(items), MARKER), 120)
     try:
@@ -507,7 +675,24 @@ class Redline(engine.Agent):
     self.gate_log = results
     bad = [r for r in results if not r.get("ok")]
     await self.note(f"gate: {len(results) - len(bad)}/{len(results)} pass")
-    return [f"[gate, hard] {r['path']}: {r['why']}" for r in bad]
+    lines = [f"[gate, hard] {r['path']}: {r['why']}" for r in bad]
+    files = [r["path"] for r in results if r.get("ok") and not r["path"].endswith("/")]
+    if files:
+      outs = sorted({posixpath.dirname(f) for f in files})
+      raw = await self.sh(
+          py(PROVENANCE_PY, json.dumps(files), json.dumps(self.roots()),
+             json.dumps(outs + ["/tmp", "/logs"])),
+          300,
+      )
+      try:
+        issues = json.loads(raw.strip().splitlines()[-1])
+      except (json.JSONDecodeError, IndexError):
+        await self.note(f"provenance: unreadable output {raw[:200]!r}")
+        issues = []
+      self.gate_log += [{"path": "provenance", "ok": False, "why": i} for i in issues]
+      await self.note(f"provenance: {len(issues)} issues")
+      lines += [f"[gate, hard] provenance: {i}" for i in issues]
+    return lines
 
   async def check(self) -> list[str]:
     self.phase = "check"
@@ -544,6 +729,15 @@ class Redline(engine.Agent):
         lines.append(
             f"[checker, {sev}] {r.get('constraint', '-')}: {r.get('issue', '')}"
             f" -> fix: {r.get('fix', '')}"
+        )
+    hard = {str(c.get("id")) for c in (self.register.get("constraints") or [])
+            if isinstance(c, dict) and c.get("hard")}
+    for c in self.compliance:
+      if str(c.get("id")) in hard and c.get("status") == "unverified":
+        lines.append(
+            f"[checker, major] {c.get('id')}: not verifiable from the files"
+            f" ({c.get('evidence', '')}) -> fix: check it with code and state"
+            " the evidence in the deliverable"
         )
     await self.note(
         f"check: verdict {verdict.get('verdict')}, {len(lines)} hard/major"
@@ -642,6 +836,7 @@ class Redline(engine.Agent):
         engine.FINISH_MARGIN_SEC if left is None
         else min(engine.FINISH_MARGIN_SEC, max(left, 0) / 4)
     )
+    self.total_time = left
     recon = await self.recon() if USE_RECON else ""
     if USE_REGISTER:
       await self.build_register(recon)
@@ -652,6 +847,7 @@ class Redline(engine.Agent):
                 workdir=self.session.workdir,
                 mcp=mcp,
                 minutes=int(left / 60) if left else "unlimited",
+                facts=FACTS,
             )
             + ("\nREQUIREMENTS REGISTER\n" + self.register_text() if USE_REGISTER else ""),
         },
@@ -665,7 +861,7 @@ class Redline(engine.Agent):
     checks_done, gate_fixes = 0, 0
     while self.time_ok(CHECK_MIN_SEC / 3) and self.turns < MAX_TURNS:
       redlines = await self.gate() if USE_GATE else []
-      if checks_done < CHECK_ROUNDS and self.time_ok(CHECK_MIN_SEC):
+      if (checks_done < CHECK_ROUNDS or self.time_ample(checks_done)) and self.time_ok(CHECK_MIN_SEC):
         redlines += await self.check()
         checks_done += 1
       elif not redlines or gate_fixes >= GATE_ROUNDS:
@@ -675,7 +871,7 @@ class Redline(engine.Agent):
       if not redlines:
         break
       self.fixed_after_check = bool(self.compliance)
-      self.messages.append({"role": "user", "content": FIX_PROMPT.format(redlines="\n".join(redlines))})
+      self.messages.append({"role": "user", "content": FIX_PROMPT.format(redlines="\n".join(redlines), facts=FACTS)})
       summary = await self.work()
     final = self.stamp(summary)
     self.session.final_message = final

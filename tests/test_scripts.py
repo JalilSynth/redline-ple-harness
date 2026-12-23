@@ -53,3 +53,30 @@ def test_recon_lists_files(tmp_path):
   (tmp_path / "a.csv").write_text("x\n1\n")
   out = run(harness.RECON_PY, json.dumps([str(tmp_path)]))
   assert "FILES: 1" in out and "a.csv" in out and "PYTHON" in out
+
+
+def test_provenance_flags_made_up_codes_clauses_and_repeats(tmp_path):
+  openpyxl = __import__("pytest").importorskip("openpyxl")
+  proj, out = tmp_path / "project", tmp_path / "output"
+  proj.mkdir(); out.mkdir()
+  (proj / "catalogue.csv").write_text("deck_code,capacity\nB36-20,450\nB36-18,600\n")
+  (proj / "criteria.md").write_text("Section 4.2: use 0.6W for ASD.\n")
+  wb = openpyxl.Workbook()
+  ws = wb.active; ws.title = "Deck"
+  for row in (["zone", "deck_code", "shear_plf"], ["Z1", "B36-20", 50.0], ["Z2", "D1", 50.0],
+              ["Z3", "B36-18", 50.0], ["Z4", "B36-20", 50.0]):
+    ws.append(row)
+  reg = wb.create_sheet("Register")
+  for row in (["document", "clause", "requirement"], ["criteria.md", "4.2", "ASD"],
+              ["criteria.md", "9.9", "made up"], ["nowhere.pdf", "1", "made up"]):
+    reg.append(row)
+  wb.save(out / "schedule.xlsx")
+  with zipfile.ZipFile(out / "submission.zip", "w") as z:
+    z.write(out / "schedule.xlsx", "schedule.xlsx")
+  got = json.loads(run(harness.PROVENANCE_PY, json.dumps([str(out / "submission.zip")]),
+                       json.dumps([str(tmp_path)]), json.dumps([str(out)])))
+  text = "\n".join(got)
+  assert "D1 not found" in text and "B36-20" not in text.split("D1")[0]
+  assert "'9.9' does not appear" in text and "'4.2'" not in text
+  assert "'nowhere.pdf', which is not a project document" in text
+  assert "shear_plf: all 4 rows are 50" in text
