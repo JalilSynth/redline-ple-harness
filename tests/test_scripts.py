@@ -82,3 +82,15 @@ def test_provenance_flags_made_up_codes_clauses_and_repeats(tmp_path):
   assert "'9.9' does not appear" in text and "'4.2'" not in text
   assert "'nowhere.pdf', which is not a project document" in text
   assert "shear_plf: all 4 rows are 50" in text
+
+
+def test_brief_outputs_finds_task_folder_and_exact_zip():
+  brief = (
+      "You are working in `/filesystem/dc_x__blind`. Write the final deliverable to "
+      "`/filesystem/dc_x__blind/output/submission.zip`.\n"
+      "write your deliverable to `/filesystem/dc_x__blind/output/submission.zip`."
+  )
+  root, outs = harness.brief_outputs(brief)
+  assert root == "/filesystem/dc_x__blind"
+  assert outs == ["/filesystem/dc_x__blind/output/submission.zip"]
+  assert harness.brief_outputs("no paths here") == ("", [])

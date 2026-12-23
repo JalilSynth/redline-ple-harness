@@ -38,17 +38,35 @@ import json
 import os
 import re
 import posixpath
+import shlex
 import time
 from typing import Any
 
 import engine
 import taskbridge
 
+# an absolute output path the brief names, e.g. /filesystem/<task>/output/submission.zip
+OUTPUT_RE = re.compile(r"(/[^\s`'\"()<>]+?)/output/([^\s`'\"()<>]*[^\s`'\"()<>.,;:])")
+
+
+def brief_outputs(text: str) -> tuple[str, list[str]]:
+  """The task folder and the output files that the brief names.
+
+  The kit's working folder can be a parent of the task folder, so a relative
+  `output/submission.zip` written from there lands outside the graded place.
+  """
+  roots, outs = [], []
+  for m in OUTPUT_RE.finditer(text or ""):
+    roots.append(m.group(1))
+    outs.append(m.group(1) + "/output/" + m.group(2))
+  root = max(set(roots), key=roots.count) if roots else ""
+  return root, list(dict.fromkeys(o for o in outs if not o.endswith("/")))
+
 PROFILES = {
     # turns: tool-calling turns of the worker across all rounds
     # rounds: checker rounds (0 = no checker, gate only)
     "lean": {"turns": 80, "rounds": 0},
-    "standard": {"turns": 200, "rounds": 1},
+    "standard": {"turns": 400, "rounds": 1},
     "deep": {"turns": 400, "rounds": 2},
 }
 PROFILE = os.environ.get("REDLINE_PROFILE", "standard").strip().lower()
@@ -139,6 +157,13 @@ Answer with one JSON object and nothing else:
   "compliance": [{"id": "<register id>", "status": "met" | "not_met" | "unverified", "evidence": "<short>"}]
 }
 Use "issue" only when there is no hard or major redline. List at most 15 redlines, most severe first."""
+
+PACKAGE_PROMPT = """The required deliverable is still missing:
+{paths}
+Write it now at exactly that absolute path, from the files and results you already have.
+Do not add new numbers, codes or clauses to fill gaps: anything you could not trace to a
+project document or your own calculation goes under "Unresolved". Then check the file
+exists with `ls -l` on that absolute path and stop."""
 
 FIX_PROMPT = """The checker returned the package with these redlines (gate = automatic file checks, checker = \
 independent engineering review):
@@ -487,6 +512,18 @@ class Redline(engine.Agent):
     self.t0 = time.monotonic()
     self.fixed_after_check = False
     self.total_time: float | None = None
+    self.extra_turns = 0
+    root, self.required = brief_outputs(session.instruction)
+    if root and root != session.workdir.rstrip("/"):
+      # every command, relative path and prompt now starts in the task folder
+      session.workdir = root
+
+  async def bash(self, command: str, timeout_sec: int = 120) -> str:
+    # each command is a fresh shell in the kit's folder: start it in the task's
+    return await super().bash(
+        f"cd {shlex.quote(self.session.workdir)} 2>/dev/null; {command}",
+        timeout_sec,
+    )
 
   # ----------------------------------------------------------- telemetry --
 
@@ -667,8 +704,12 @@ class Redline(engine.Agent):
     items = [
         d for d in self.deliverables()
         if d["path"].rstrip("/") in brief or d["given"].rstrip("/") in brief
-        or posixpath.basename(d["path"].rstrip("/")) in brief
     ]
+    # the exact files the brief names are always checked, wherever the
+    # register put them: a zip written one folder off is not graded
+    have = {d["path"] for d in items}
+    items += [{"path": p, "format": posixpath.splitext(p)[1].strip("."),
+               "given": p} for p in self.required if p not in have]
     if not items:
       await self.note("gate: no deliverable path from the brief to check")
       return []
@@ -758,8 +799,8 @@ class Redline(engine.Agent):
     while True:
       if not self.time_ok(0):
         return await self.finish("Time is almost up.")
-      if self.turns >= MAX_TURNS:
-        await self.note(f"turn budget of {MAX_TURNS} reached")
+      if self.turns >= MAX_TURNS + self.extra_turns:
+        await self.note(f"turn budget of {MAX_TURNS + self.extra_turns} reached")
         return await self.finish("The turn budget for this task is used up.")
       try:
         reply = await self.complete(head=head)
@@ -809,6 +850,15 @@ class Redline(engine.Agent):
         self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
       if self.prompt_tokens > self.compact_at():
         await self.compact()
+
+  async def missing_outputs(self) -> list[str]:
+    """Required output files (named in the brief) that are absent or empty."""
+    if not self.required:
+      return []
+    raw = await self.sh(
+        "for p in " + " ".join(shlex.quote(p) for p in self.required)
+        + '; do [ -s "$p" ] || echo "$p"; done', 60)
+    return [l.strip() for l in raw.splitlines() if l.strip().startswith("/")]
 
   def stamp(self, summary: str) -> str:
     """The final message: the worker's summary plus the register's status."""
@@ -879,6 +929,22 @@ class Redline(engine.Agent):
       self.fixed_after_check = bool(self.compliance)
       self.messages.append({"role": "user", "content": FIX_PROMPT.format(redlines="\n".join(redlines), facts=FACTS)})
       summary = await self.work()
+    missing = await self.missing_outputs()
+    if missing and self.time_ok(CHECK_MIN_SEC / 6):
+      # one last round only to package what exists, never to invent more
+      self.extra_turns = self.turns - MAX_TURNS + 40 if self.turns >= MAX_TURNS else 0
+      self.messages.append({"role": "user", "content": PACKAGE_PROMPT.format(
+          paths="\n".join(missing))})
+      summary = await self.work()
+      missing = await self.missing_outputs()
+    if missing:
+      # never let the summary claim files that are not there
+      summary = (
+          "NOT DELIVERED. These required files do not exist: "
+          + ", ".join(missing)
+          + ". Nothing below was submitted; treat it as unfinished notes, not results.\n\n"
+          + summary
+      )
     final = self.stamp(summary)
     self.session.final_message = final
     await self.telemetry()
