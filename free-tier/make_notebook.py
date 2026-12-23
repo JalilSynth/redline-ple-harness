@@ -98,7 +98,12 @@ def publish():
 time.sleep(5)
 publish()
 print("published the tunnel to the topic; check from the VM with: curl -s localhost:4000/status")
-print(requests.get(f"{URL}/v1/models", headers={"Authorization": f"Bearer {KEY}"}, timeout=60).json())""")
+# a new quick-tunnel hostname can take a minute or two to resolve: retry instead of failing the commit
+for attempt in range(24):
+    try:
+        print(requests.get(f"{URL}/v1/models", headers={"Authorization": f"Bearer {KEY}"}, timeout=60).json()); break
+    except Exception as exc:
+        print("tunnel not reachable yet:", type(exc).__name__, flush=True); time.sleep(10)""")
 
 code("""# Keep serving until RUN_HOURS, or until IDLE_STOP_MIN pass without a request after runs started;
 # re-publish the URL and log health every 5 minutes. When this cell ends the commit ends and the GPU is freed.
