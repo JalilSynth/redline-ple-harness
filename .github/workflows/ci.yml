@@ -11,7 +11,7 @@ jobs:
           uv venv --python 3.12 .venv
           uv pip install --python .venv/bin/python -r requirements.txt -r requirements-dev.txt
       - name: openpyxl for the container scripts
-        run: python3 -m pip install -q --user openpyxl==3.1.5 || true
+        run: python3 -m pip install -q --user --break-system-packages openpyxl==3.1.5 || true
       - name: Unit tests
         run: .venv/bin/python -m pytest -q tests
       - name: Protocol smoke test (scripted model, Docker task container)
