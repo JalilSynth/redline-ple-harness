@@ -62,6 +62,22 @@ def brief_outputs(text: str) -> tuple[str, list[str]]:
   root = max(set(roots), key=roots.count) if roots else ""
   return root, list(dict.fromkeys(o for o in outs if not o.endswith("/")))
 
+# a number as written in a document or a command: 1980, 1,980, 32.6, -0.21
+NUM_RE = re.compile(r"(?<![A-Za-z0-9_.])-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![0-9])")
+
+
+def canon(value: Any) -> str:
+  """One spelling per number: 1,980 / 1980.0 / -1980 all become '1980'."""
+  try:
+    return "%.6g" % abs(float(str(value).replace(",", "")))
+  except ValueError:
+    return ""
+
+
+def numbers_in(text: str) -> set[str]:
+  return {canon(m.group(0)) for m in NUM_RE.finditer(text or "")} - {""}
+
+
 PROFILES = {
     # turns: tool-calling turns of the worker across all rounds
     # rounds: checker rounds (0 = no checker, gate only)
@@ -350,11 +366,31 @@ print('\n\n'.join(out)[:budget] if out else '(no deliverable files found)')
 PROVENANCE_PY = r'''
 import os, sys, json, re, zipfile, io, shutil, subprocess
 deliv, roots, skip = json.loads(sys.argv[1]), json.loads(sys.argv[2]), json.loads(sys.argv[3])
+# numbers the model typed (in a script, a file or an edit) before any tool printed them
+typed = set(json.loads(sys.argv[4])) if len(sys.argv) > 4 else set()
+NUM_RE = re.compile(r"(?<![A-Za-z0-9_.])-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![0-9])")
+def canon(v):
+    try:
+        return '%.6g' % abs(float(str(v).replace(',', '')))
+    except ValueError:
+        return ''
+def nums(text):
+    return {canon(m.group(0)) for m in NUM_RE.finditer(text or '')} - {''}
+def trivial(c):
+    f = float(c)
+    return f == int(f) and f < 13
 skip = [os.path.realpath(s).rstrip('/') + '/' for s in skip]
 def pdf_text(data):
     if shutil.which('pdftotext'):
+        import tempfile
         try:
-            return subprocess.run(['pdftotext', '-layout', '-', '-'], input=data, capture_output=True, timeout=60).stdout.decode('utf-8', 'replace')
+            # a file path, not stdin: not every pdftotext reads a PDF from '-'
+            with tempfile.NamedTemporaryFile(suffix='.pdf', delete=False) as f:
+                f.write(data)
+            out = subprocess.run(['pdftotext', '-layout', f.name, '-'], capture_output=True, timeout=60).stdout.decode('utf-8', 'replace')
+            os.unlink(f.name)
+            if out.strip():
+                return out
         except Exception:
             pass
     try:
@@ -405,13 +441,18 @@ for root in roots:
 corpus = '\n'.join(t for t in docs.values() if t)
 low = corpus.lower()
 # tables in the deliverables, zips opened
-tables = []
+tables, issues = [], []
 def add(name, data):
     ext = os.path.splitext(name)[1].lower()
     if ext == '.zip':
         z = zipfile.ZipFile(io.BytesIO(data))
-        for n in z.namelist():
-            if not n.endswith('/'):
+        names = [n for n in z.namelist() if not n.endswith('/')]
+        top = {n for n in names if '/' not in n}
+        stale = sorted(n for n in names if '/' in n and n.rsplit('/', 1)[1] in top)
+        if stale:
+            issues.append('%s holds second copies in subfolders (%s): rebuild it from inside the output folder with only the final files at its root' % (os.path.basename(name), ', '.join(stale[:4])))
+        for n in names:
+            if n not in stale:
                 add(name + '::' + n, z.read(n))
     elif ext == '.xlsx':
         for sheet, rows in xlsx_rows(data).items():
@@ -419,6 +460,21 @@ def add(name, data):
     elif ext == '.csv':
         import csv
         tables.append((name.split('::')[-1], list(csv.reader(io.StringIO(data.decode('utf-8', 'replace'))))))
+    elif ext == '.json':
+        try:
+            leaves = []
+            def walk(v, key):
+                if isinstance(v, dict):
+                    for k, x in v.items(): walk(x, k)
+                elif isinstance(v, list):
+                    for x in v: walk(x, key)
+                elif isinstance(v, (int, float)) and not isinstance(v, bool):
+                    leaves.append([key, v])
+            walk(json.loads(data.decode('utf-8', 'replace')), '')
+            if leaves:
+                tables.append((name.split('::')[-1], [['key', 'value']] + leaves))
+        except ValueError:
+            pass
 for p in deliv:
     try:
         if os.path.isfile(p):
@@ -430,7 +486,26 @@ for p in deliv:
 def norm(v):
     return str(v).strip() if v is not None else ''
 CODE = re.compile(r'(^|_)(code|section|type|catalog|catalogue|model|product|sku|mark)($|_)')
-issues = []
+lines = [l for l in corpus.splitlines() if l.strip()]
+def number(v):
+    if isinstance(v, bool) or v is None:
+        return ''
+    if isinstance(v, (int, float)):
+        return canon(v)
+    t = norm(v)
+    return canon(t) if NUM_RE.fullmatch(t) else ''
+def shape(code):
+    # B36-20 -> a pattern for its catalogue siblings (B36-18, B24-20, ...)
+    return re.compile(r'(?<![A-Za-z0-9])' + re.sub(r'\d+', r'\\d+', re.escape(code)) + r'(?![A-Za-z0-9])')
+unsourced = []
+def key(name):
+    return re.sub(r'[\s_]+', '-', os.path.splitext(name)[0].lower())
+def find_doc(doc, missing):
+    # 'UFC 3-220-01' names UFC_3-220-01_Geotechnical_Engineering_2012_c3.pdf
+    if doc in docs:
+        return docs[doc]
+    k = key(doc)
+    return next((t for n, t in docs.items() if key(n) == k or key(n).startswith(k + '-')), missing)
 for name, rows in tables:
     rows = [r for r in rows if r and any(v not in (None, '') for v in r)]
     if len(rows) < 2:
@@ -453,16 +528,60 @@ for name, rows in tables:
             cl = norm(r[ci]) if ci < len(r) else ''
             if not doc:
                 continue
-            hit = docs.get(doc) if doc in docs else next((t for n, t in docs.items() if doc.lower() in n.lower() or os.path.splitext(n)[0].lower() == os.path.splitext(doc)[0].lower()), False)
+            hit = find_doc(doc, False)
             if hit is False:
                 issues.append('%s: cites %r, which is not a project document' % (name, doc))
             elif hit and cl and not re.search(r'(?<![\w.])' + re.escape(cl) + r'(?![\w])', hit):
                 issues.append('%s: clause %r does not appear in %s (cite only clauses you can quote)' % (name, cl, doc))
+    # numbers typed by hand that no document has and no calculation printed
+    if typed:
+        for r in body:
+            for i, v in enumerate(r):
+                c = number(v)
+                # typed before any tool printed it: the model did not read it anywhere,
+                # even if the same digits happen to sit in some document
+                if c and c in typed and not trivial(c):
+                    h = head[i] if i < len(head) else 'column %d' % (i + 1)
+                    unsourced.append('%s %s = %s' % (name, h, norm(v)))
+    # a catalogue row: its numbers must come from that code's own line
+    for i, h in enumerate(head):
+        if not CODE.search(h):
+            continue
+        for r in body:
+            code = norm(r[i]) if i < len(r) else ''
+            if not code or not re.search(r'\d', code):
+                continue
+            own = [l for l in lines if re.search(r'(?<![A-Za-z0-9])' + re.escape(code) + r'(?![A-Za-z0-9])', l)]
+            if not own:
+                continue
+            mine, sib = nums('\n'.join(own)), shape(code)
+            for j, v in enumerate(r):
+                c = number(v)
+                if j == i or not c or c in mine or trivial(c):
+                    continue
+                other = next((m.group(0) for l in lines if c in nums(l) for m in sib.finditer(l) if m.group(0) != code), None)
+                if other:
+                    hj = head[j] if j < len(head) else 'column %d' % (j + 1)
+                    issues.append('%s: row %s has %s = %s, which the catalogue gives for %s, not for %s (copy the whole row of the code you chose)' % (name, code, hj, norm(v), other, code))
+                    break
+    # register values must appear in the document they cite
+    if 'document' in head and 'value' in head:
+        di, vi = head.index('document'), head.index('value')
+        for r in body:
+            doc = norm(r[di]) if di < len(r) else ''
+            want = nums(norm(r[vi])) if vi < len(r) else set()
+            hit = find_doc(doc, None) if doc else None
+            if hit and want and not (want & nums(hit)):
+                src = [n for n, t in docs.items() if t and want <= nums(t)]
+                issues.append('%s: value %s is not in %s%s (cite the document that states it)' % (
+                    name, norm(r[vi]), doc, '; the same number appears in ' + ', '.join(src[:3]) if src else ''))
     # numeric columns that are one repeated value
     for i, h in enumerate(head):
         vals = [v for v in col(i) if isinstance(v, (int, float)) and not isinstance(v, bool)]
         if len(vals) >= 4 and len(vals) == len(col(i)) and len(set(vals)) == 1 and vals[0] not in (0, 1):
             issues.append('%s column %s: all %d rows are %g (placeholder, or not computed per row?)' % (name, h, len(vals), vals[0]))
+if unsourced:
+    issues.insert(0, 'numbers typed by hand before any document or calculation printed them: %s. Take each from the document row that states it, or compute it in a script that reads its inputs from the documents and prints the result; if neither is possible, leave it out and list it under Unresolved' % '; '.join(unsourced[:12]))
 print(json.dumps(issues[:15]))
 '''
 
@@ -513,6 +632,10 @@ class Redline(engine.Agent):
     self.fixed_after_check = False
     self.total_time: float | None = None
     self.extra_turns = 0
+    # number provenance: what a tool printed (documents read, calculations run)
+    # before the model wrote it, versus what the model typed first
+    self.seen: set[str] = numbers_in(session.instruction)
+    self.typed: set[str] = set()
     root, self.required = brief_outputs(session.instruction)
     if root and root != session.workdir.rstrip("/"):
       # every command, relative path and prompt now starts in the task folder
@@ -524,6 +647,19 @@ class Redline(engine.Agent):
         f"cd {shlex.quote(self.session.workdir)} 2>/dev/null; {command}",
         timeout_sec,
     )
+
+  async def run_tool(self, name: str, args: dict[str, Any]) -> str:
+    if isinstance(args, dict):
+      written = " ".join(
+          str(args.get(k) or "") for k in ("content", "new_text", "new_string", "text")
+      )
+      command = str(args.get("command") or "")
+      if name == "bash" and any(t in command for t in ("<<", "python", "print", "echo", ">")):
+        written += " " + command
+      self.typed |= numbers_in(written) - self.seen
+    out = await super().run_tool(name, args)
+    self.seen |= numbers_in(out) - self.typed
+    return out
 
   # ----------------------------------------------------------- telemetry --
 
@@ -728,7 +864,9 @@ class Redline(engine.Agent):
       outs = sorted({posixpath.dirname(f) for f in files})
       raw = await self.sh(
           py(PROVENANCE_PY, json.dumps(files), json.dumps(self.roots()),
-             json.dumps(outs + ["/tmp", "/logs"])),
+             json.dumps(outs + ["/tmp", "/logs"]),
+             json.dumps(sorted(c for c in self.typed if float(c) >= 13
+                               or float(c) != int(float(c)))[:6000])),
           300,
       )
       try:
@@ -894,6 +1032,7 @@ class Redline(engine.Agent):
     )
     self.total_time = left
     recon = await self.recon() if USE_RECON else ""
+    self.seen |= numbers_in(recon)
     if USE_REGISTER:
       await self.build_register(recon)
     self.messages = [
@@ -927,6 +1066,7 @@ class Redline(engine.Agent):
       if not redlines:
         break
       self.fixed_after_check = bool(self.compliance)
+      self.seen |= numbers_in("\n".join(redlines)) - self.typed
       self.messages.append({"role": "user", "content": FIX_PROMPT.format(redlines="\n".join(redlines), facts=FACTS)})
       summary = await self.work()
     missing = await self.missing_outputs()
@@ -945,6 +1085,15 @@ class Redline(engine.Agent):
           + ". Nothing below was submitted; treat it as unfinished notes, not results.\n\n"
           + summary
       )
+    if USE_GATE and not missing and self.time_ok(60):
+      # the last fix round is checked too: whatever still has no source is
+      # named in the summary, never passed off as verified
+      left = [l.split("provenance: ", 1)[1] for l in await self.gate() if "provenance: " in l]
+      if left:
+        summary += (
+            "\n\n## Values without a source (NOT verified, do not rely on them)\n"
+            + "\n".join(f"- {l}" for l in left)
+        )
     final = self.stamp(summary)
     self.session.final_message = final
     await self.telemetry()

@@ -94,3 +94,43 @@ def test_brief_outputs_finds_task_folder_and_exact_zip():
   assert root == "/filesystem/dc_x__blind"
   assert outs == ["/filesystem/dc_x__blind/output/submission.zip"]
   assert harness.brief_outputs("no paths here") == ("", [])
+
+
+def test_numbers_in_one_spelling_per_number():
+  assert harness.numbers_in("cap 1,980 plf, G' 32.60, D20-36/9-4, -0.21") >= {"1980", "32.6", "0.21"}
+  assert harness.canon("1980.0") == harness.canon(1980) == "1980"
+
+
+def test_provenance_flags_typed_numbers_mixed_rows_wrong_citations_and_stale_copies(tmp_path):
+  openpyxl = __import__("pytest").importorskip("openpyxl")
+  if subprocess.run(["python3", "-c", "import openpyxl"], capture_output=True).returncode:
+    __import__("pytest").skip("the container-side python3 has no openpyxl")
+  proj, out = tmp_path / "project", tmp_path / "output"
+  proj.mkdir(); out.mkdir()
+  (proj / "deck_catalogue.csv").write_text(
+      "deck_code,capacity_plf,unit_cost\nD22-36/7-4,1980,3.95\nD20-36/9-4,2980,4.77\n")
+  (proj / "AHJ_Letter.md").write_text("Basic wind speed V: 115 mph.\n")
+  (proj / "TS-2026-02_Topo_Study.md").write_text("1. Setting: the ground rises 190 ft.\n")
+  wb = openpyxl.Workbook()
+  ws = wb.active; ws.title = "DeckZones"
+  for row in (["zone", "deck_code", "capacity_plf", "cost_usd"],
+              ["Z1", "D20-36/9-4", 1980, 15000], ["Z2", "D22-36/7-4", 1980, 7821]):
+    ws.append(row)
+  reg = wb.create_sheet("Register")
+  for row in (["document", "clause", "requirement", "value"],
+              ["TS 2026 02", "1", "wind speed", 115], ["AHJ_Letter.md", "", "wind speed", "115 mph"]):
+    reg.append(row)
+  wb.save(out / "schedule.xlsx")
+  with zipfile.ZipFile(out / "submission.zip", "w") as z:
+    z.write(out / "schedule.xlsx", "schedule.xlsx")
+    z.write(out / "schedule.xlsx", "filesystem/task/output/schedule.xlsx")
+  # 15000 was typed by the model before any tool printed it; 7821 came out of a calculation
+  got = json.loads(run(harness.PROVENANCE_PY, json.dumps([str(out / "submission.zip")]),
+                       json.dumps([str(tmp_path)]), json.dumps([str(out)]), json.dumps(["15000"])))
+  text = "\n".join(got)
+  assert "typed by hand" in text and "cost_usd = 15000" in text and "7821" not in text
+  assert "row D20-36/9-4 has capacity_plf = 1980, which the catalogue gives for D22-36/7-4" in text
+  assert "row D22-36/7-4" not in text
+  assert "value 115 is not in TS 2026 02; the same number appears in AHJ_Letter.md" in text
+  assert "value 115 mph is not in AHJ_Letter.md" not in text
+  assert "second copies in subfolders (filesystem/task/output/schedule.xlsx)" in text
