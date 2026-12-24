@@ -10,7 +10,8 @@
 # mode=run needs the Kaggle notebook serving: runs eval/run.py per task, then merges the artifacts.
 #   Start the run first, then the notebook: each job waits up to 60 minutes for the model server.
 # mode=mock needs no GPU: the same run against tests/mock_model.py, which writes a placeholder zip
-#   with a relative path; it fails unless the kit collected the zip from the exact output path.
+#   with a relative path; it fails unless the kit collected the zip from the exact output path
+#   (and runs the provenance gate on it, so a harness change is tested end to end for free).
 name: ple-dev
 on:
   push:  # until this file is on main (workflow_dispatch only lists main's workflows); repo variables
