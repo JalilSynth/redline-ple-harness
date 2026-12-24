@@ -8,6 +8,7 @@
 #
 # mode=prep needs no model: frees disk, installs the kit, builds the entry and downloads the tasks.
 # mode=run needs the Kaggle notebook serving: runs eval/run.py per task, then merges the artifacts.
+#   Start the run first, then the notebook: each job waits up to 60 minutes for the model server.
 # mode=mock needs no GPU: the same run against tests/mock_model.py, which writes a placeholder zip
 #   with a relative path; it fails unless the kit collected the zip from the exact output path.
 name: ple-dev
